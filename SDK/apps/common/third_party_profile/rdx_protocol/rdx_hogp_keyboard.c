@@ -89,9 +89,6 @@ static u8 s_subscription_update_pending = 0;
 
 #define RDX_HOGP_PROTOCOL_MODE_REPORT    1
 
-#define RDX_HOGP_CONTROL_POINT_SUSPEND       0
-#define RDX_HOGP_CONTROL_POINT_EXIT_SUSPEND  1
-
 #define RDX_HOGP_SUB_UPDATE_NONE             0
 #define RDX_HOGP_SUB_UPDATE_ENABLE           1
 #define RDX_HOGP_SUB_UPDATE_DISABLE          2
@@ -103,7 +100,6 @@ static u8 s_subscription_update_pending = 0;
 #define RDX_HOGP_ATT_ERR_INSUFFICIENT_ENCRYPTION        0x0f
 #define RDX_HOGP_ATT_ERR_VALUE_NOT_ALLOWED              0x13
 
-static volatile u8 s_hogp_suspended = 0;
 static u8 s_hid_protocol_mode = RDX_HOGP_PROTOCOL_MODE_REPORT;
 
 static void rdx_hogp_current_report_clear(void)
@@ -141,7 +137,6 @@ static void hogp_runtime_state_reset(void)
     s_hid_con_handle = 0;
     s_hid_notify_enabled = 0;
     s_hogp_encrypted = 0;
-    s_hogp_suspended = 0;
     s_hid_protocol_mode = RDX_HOGP_PROTOCOL_MODE_REPORT;
     s_hid_output_report = RDX_HOGP_OUTPUT_REPORT_DEFAULT_VALUE;
     s_subscription_update_pending = RDX_HOGP_SUB_UPDATE_NONE;
@@ -412,22 +407,13 @@ int rdx_hogp_att_write(hci_con_handle_t connection_handle,
         if (buffer_size != 1) {
             return RDX_HOGP_ATT_ERR_INVALID_ATTRIBUTE_VALUE_LEN;
         }
-        if (buffer[0] == RDX_HOGP_CONTROL_POINT_SUSPEND) {
-            rdx_hogp_ready_drop_cleanup();
-            s_hogp_suspended = 1;
-            RDX_HOGP_LOG("control point: suspend");
-            rdx_hogp_dump_state();
-            return 0;
-        }
-        if (buffer[0] == RDX_HOGP_CONTROL_POINT_EXIT_SUSPEND) {
-            s_hogp_suspended = 0;
-            rdx_hogp_input_wake();
-            RDX_HOGP_LOG("control point: exit suspend");
-            rdx_hogp_dump_state();
-            return 0;
-        }
-        RDX_HOGP_ERROR("control point rejected val=0x%02x", buffer[0]);
-        return RDX_HOGP_ATT_ERR_VALUE_NOT_ALLOWED;
+        /* HID Control Point (Suspend 0x00 / Exit Suspend 0x01) is accepted and
+         * intentionally ignored. The device runs its own low-power policy, and
+         * macOS writes Suspend on sleep but does not reliably write Exit
+         * Suspend on wake; tracking it left HID not ready after Mac wake. The
+         * characteristic stays in the table because HIDS makes it mandatory. */
+        RDX_HOGP_LOG("control point val=0x%02x ignored", buffer[0]);
+        return 0;
     case HID_INPUT_REPORT_CLIENT_CONFIGURATION_HANDLE:
         if (offset != 0) {
             return RDX_HOGP_ATT_ERR_INVALID_OFFSET;
@@ -504,9 +490,6 @@ u8 rdx_hogp_keyboard_is_ready(void)
         return 0;
     }
     if (!s_hid_notify_enabled) {
-        return 0;
-    }
-    if (s_hogp_suspended) {
         return 0;
     }
 #if RDX_HOGP_ENCRYPTION_REQUIRED
@@ -673,12 +656,11 @@ int rdx_hogp_keyboard_release_all(void)
 ******************************************************************************/
 void rdx_hogp_dump_state(void)
 {
-    RDX_HOGP_LOG("state conn=%d con=0x%04x ccc=%d enc=%d suspend=%d ready=%d hdl=%p",
+    RDX_HOGP_LOG("state conn=%d con=0x%04x ccc=%d enc=%d ready=%d hdl=%p",
                  s_hogp_connected,
                  s_hid_con_handle,
                  s_hid_notify_enabled,
                  s_hogp_encrypted,
-                 s_hogp_suspended,
                  rdx_hogp_keyboard_is_ready(),
                  s_hogp_app_ble_hdl);
 }
@@ -706,7 +688,6 @@ void rdx_hogp_on_connected_with_hdl(void *app_ble_hdl,
         con_handle, HID_INPUT_REPORT_CLIENT_CONFIGURATION_HANDLE);
     s_hid_notify_enabled = (ccc_config & 0x0001) ? 1 : 0;
     s_hogp_encrypted = encrypted ? 1 : 0;
-    s_hogp_suspended = 0;
     rdx_hogp_input_wake();
     s_hid_protocol_mode = RDX_HOGP_PROTOCOL_MODE_REPORT;
     if (s_hid_notify_enabled) {
@@ -743,7 +724,6 @@ void rdx_hogp_on_disconnected(u16 con_handle)
     s_hid_con_handle = 0;
     s_hid_notify_enabled = 0;
     s_hogp_encrypted = 0;
-    s_hogp_suspended = 0;
     if (s_peer_identity_con_handle == con_handle) {
         rdx_hogp_peer_identity_reset();
     }
