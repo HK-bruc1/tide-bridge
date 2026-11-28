@@ -401,9 +401,12 @@ def check_reconnect():
     source = r'''
 static int cdc_file_busy;
 static int cdc_download_busy;
+static int format_service_status;
+static int rdx_business_started=1;
+int rdx_app_business_started(void) { return rdx_business_started; }
 int rdx_record_format_download_busy(void) { return cdc_download_busy; }
 int rdx_record_format_download_conflict(const char *operation) { return cdc_download_busy; }
-int rdx_record_format_service_status(void) { return cdc_download_busy; }
+int rdx_record_format_service_status(void) { return format_service_status ? format_service_status : cdc_download_busy; }
 int rdx_factory_audio_file_busy(void) { return cdc_file_busy; }
 void rdx_factory_audio_frame(const void *d, unsigned n) {}
 
@@ -564,6 +567,17 @@ int test_reconnect(void) {
     }
     record_status.run=RECORD_STATE_STOP;
     CHECK(rdx_app_rdx_rebind_is_idle());
+    CHECK(!rdx_pc_storage_is_busy());
+    /* Cold OFF PC mode runs before RDX starts; static boot-pending rf_service=1
+     * must not reject PC takeover, while warm RDX boot recovery still blocks it. */
+    rdx_business_started=0; rdx_app_init_flag=0; format_service_status=1;
+    CHECK(!rdx_pc_storage_is_busy());
+    CHECK(rdx_app_storage_activity_is_busy("SD-FORMAT", 0, 0));
+    rdx_business_started=1;
+    CHECK(rdx_pc_storage_is_busy());
+    rdx_app_init_flag=1;
+    CHECK(rdx_pc_storage_is_busy());
+    format_service_status=0;
     CHECK(!rdx_pc_storage_is_busy());
     playback_state=PB_STATE_PAUSED;
     CHECK(rdx_pc_storage_is_busy()); /* MSC admission remains strict. */

@@ -583,6 +583,11 @@ u8 rdx_app_factory_file_is_busy(void)
 
 u8 rdx_pc_storage_is_busy(void)
 {
+    /* Cold OFF PC mode runs before RDX/UXFILE starts; the static boot-pending
+     * sentinel in rdx_record_format_service_status() is not live SD activity. */
+    if (!rdx_app_business_started()) {
+        return false;
+    }
     return rdx_app_storage_activity_is_busy("PC-STORAGE", 0, 0);
 }
 

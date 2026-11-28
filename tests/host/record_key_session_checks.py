@@ -203,6 +203,7 @@ static u8 rdx_uxfile_is_index_active(void) { return file_index; }
 static u8 rdx_uxfile_is_formatting(void) { return file_format; }
 static int rdx_uxfile_sd_format_status_check(void) { return file_format; }
 static int rdx_app_init_flag=1;
+static u8 rdx_app_business_started(void) { return 1; }
 typedef struct { int state; } pb_public_info_t;
 enum { PB_STATE_UNREADY, PB_STATE_STOPPED, PB_STATE_PAUSED, PB_STATE_PLAYING };
 static int playback_state;
