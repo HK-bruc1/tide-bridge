@@ -48,13 +48,16 @@ typedef struct { u8 *data; u32 data_len,left_len,sent_size,divpack,cur_pack_num,
 #define RDX_RECORD_DELETE_REJECTED (-2)
 #define VM_RDX_RECORD_FILE_NUM 147
 #define VM_RDX_RECORD_ABORT 169
-typedef struct { u32 sn; char filename[64]; u8 record_scene; u32 start_time, frame_size; } uxfile_data_t;
-typedef struct { char name[80]; u8 data[65536]; u32 size, pos; int present, opened; } mock_file;
+typedef struct { u32 sn; char filename[64]; u8 record_scene; u32 start_time, crc32, frame_size; } uxfile_data_t;
+typedef struct mock_file { char name[80]; u8 data[65536]; u32 size, disk_size, pos; int present, opened; struct mock_file *backing; } mock_file;
 static mock_file files[640];
+static mock_file ro_handles[8];
 static int fail_delete;
 static const char *fail_delete_path;
 static int fail_write, fail_flush, fail_close, fail_truncate, fail_read, fail_seek, handles;
 static int fail_flush_call, flush_calls;
+static int open_w_calls, open_r_calls, open_rp_calls, seek_calls, close_calls;
+static int fail_open_r, fail_open_w, fail_open_rp, fail_close_call, mock_stale_verify;
 static u32 read_bytes;
 static u32 mock_time_ms, read_delay_ms;
 static u32 jiffies_msec(void) { return mock_time_ms; }
@@ -129,34 +132,59 @@ static mock_file *lookup(const char *name) {
     return NULL;
 }
 FILE *mock_open(const char *name, const char *mode) {
+    if (!strcmp(mode,"r")) { ++open_r_calls; if (fail_open_r) return NULL; }
+    else if (!strcmp(mode,"w+")) { ++open_w_calls; if (fail_open_w) return NULL; }
+    else if (!strcmp(mode,"r+")) { ++open_rp_calls; if (fail_open_rp) return NULL; }
     FILE *f=lookup(name);
     if (!f && mode[0]=='w') for (u32 i=0; i<640; ++i) if (!files[i].present) {
         f=&files[i]; memset(f,0,sizeof(*f)); strcpy(f->name,name); f->present=1; break;
     }
-    if (f) { if(f->opened) return NULL; f->pos=0; f->opened=1; ++handles; }
+    if (!f) return NULL;
+    if (f->opened) {
+        if (!strcmp(mode,"r")) {
+            for (u32 i=0; i<8; ++i) if (!ro_handles[i].opened) {
+                FILE *h=&ro_handles[i];
+                memset(h,0,sizeof(*h));
+                strcpy(h->name,f->name);
+                h->backing=f; h->opened=1; h->pos=0;
+                ++handles;
+                return h;
+            }
+        }
+        return NULL;
+    }
+    f->pos=0; f->opened=1; f->backing=NULL; f->disk_size=f->size; ++handles;
     return f;
 }
-int mock_close(FILE *f) { if(!f || !f->opened) return -1; f->opened=0; --handles; return fail_close ? -1 : 0; }
+int mock_close(FILE *f) {
+    if(!f || !f->opened) return -1;
+    ++close_calls;
+    f->opened=0; f->backing=NULL; --handles;
+    return (fail_close || (fail_close_call && close_calls==fail_close_call)) ? -1 : 0;
+}
 int mock_read(void *buf,u32 size,u32 count,FILE *f) {
+    mock_file *b=f->backing ? f->backing : f;
     u32 n=size*count;
     if (fail_read) return 0;
-    if(n>f->size-f->pos) n=f->size-f->pos;
+    if(n>b->size-f->pos) n=b->size-f->pos;
     mock_time_ms+=read_delay_ms;
-    memcpy(buf,f->data+f->pos,n); f->pos+=n; read_bytes+=n; return n;
+    memcpy(buf,b->data+f->pos,n); f->pos+=n; read_bytes+=n; return n;
 }
 int mock_write(void *buf,u32 size,u32 count,FILE *f) {
+    if (f->backing) return -1;
     u32 n=size*count; ++writes;
     if(fail_write && (!fail_path || !strcmp(f->name,fail_path))) n=n? n-1 : 0;
     if(f->pos+n>sizeof(f->data)) return -1;
     memcpy(f->data+f->pos,buf,n); f->pos+=n;
     if(f->pos>f->size) f->size=f->pos;
+    if(!mock_stale_verify) f->disk_size=f->size;
     return n;
 }
 int fget_name(FILE *f,u8 *buf,int len) { const char *p=strrchr(f->name,'/'); if(!p) p=f->name; else ++p; u32 n=strlen(p); if(n>(u32)len) n=len; memcpy(buf,p,n); return n; }
-int flen(FILE *f) { return f->size; }
-int fseek(FILE *f,u32 pos,int mode) { if(fail_seek) return -1; f->pos=pos; return 0; }
+int flen(FILE *f) { return f->backing ? (mock_stale_verify ? f->backing->disk_size : f->backing->size) : f->size; }
+int fseek(FILE *f,u32 pos,int mode) { ++seek_calls; if(fail_seek) return -1; f->pos=pos; return 0; }
 int mock_tell(FILE *f) { return f->pos; }
-int ftruncate(FILE *f,u32 n) { if(fail_truncate || n>sizeof(f->data)) return -1; f->size=n; return 0; }
+int ftruncate(FILE *f,u32 n) { if(f->backing || fail_truncate || n>sizeof(f->data)) return -1; f->size=n; if(!mock_stale_verify) f->disk_size=n; return 0; }
 int f_flush_wbuf(const char *p) { ++flush_calls; return fail_flush || (fail_flush_call && flush_calls==fail_flush_call) || strcmp(p,"storage/sd0/C/") ? -1 : 0; }
 int fdelete_by_name(const char *p) { if(fail_delete || (fail_delete_path && !strcmp(p,fail_delete_path))) return -1; FILE *f=lookup(p); if(!f) return -1; f->present=0; return 0; }
 struct vfscan { u32 file_number; FILE *items[640]; };
@@ -203,9 +231,13 @@ static void reset(void) {
     restore_progress_count=mock_time_ms=read_delay_ms=0;
     vm_read_fail=vm_readback_fail=0;
     fail_delete_path=NULL; fail_flush_call=flush_calls=0;
+    open_w_calls=open_r_calls=open_rp_calls=seek_calls=close_calls=0;
+    fail_open_r=fail_open_w=fail_open_rp=fail_close_call=mock_stale_verify=0;
     fail_alloc=0;
     fail_seek=0; read_bytes=0;
-    memset(files,0,sizeof(files)); memset(&rf_current,0,sizeof(rf_current));
+    memset(files,0,sizeof(files)); memset(ro_handles,0,sizeof(ro_handles));
+    memset(&rf_current,0,sizeof(rf_current));
+    rf_raw_fp=NULL; rf_raw_sn=rf_raw_offset=rf_session_offset=0; rf_raw_name[0]=0;
     rf_deleted_name[0]=0; fail_delete=0; rf_boot_started=0; rf_error=fail_write=fail_flush=fail_close=fail_truncate=fail_read=handles=writes=0; fail_path=NULL;
     memset(&current,0,sizeof(current)); current.sn=7; current.start_time=100;
     current.frame_size=40; strcpy(current.filename,"abc123.raw");
@@ -1130,6 +1162,178 @@ int test_abort_vm_diagnostics_preserve_data(void) {
     CHECK(!recover() && !abort_log[0] && !vm_abort_writes && !handles);
     return 0;
 }
+int test_persistent_raw_sequential_and_resume(void) {
+    reset(); rf_service=0;
+    u8 blk1[4000], blk2[4000], blk3[2000], blk4[4000], blk5[1000];
+    for(u32 i=0;i<sizeof(blk1);++i) blk1[i]=audio[i];
+    for(u32 i=0;i<sizeof(blk2);++i) blk2[i]=(i*29+7)&255;
+    for(u32 i=0;i<sizeof(blk3);++i) blk3[i]=(i*43+11)&255;
+    for(u32 i=0;i<sizeof(blk4);++i) blk4[i]=(i*53+13)&255;
+    for(u32 i=0;i<sizeof(blk5);++i) blk5[i]=(i*61+17)&255;
+    CHECK(!rdx_record_format_begin(&current,1));
+    CHECK(!rdx_record_format_frame(&current,1,blk1,40));
+    open_w_calls=open_r_calls=open_rp_calls=seek_calls=flush_calls=0;
+    CHECK(!rdx_record_format_raw_write(&current,blk1,sizeof(blk1)));
+    CHECK(!rdx_record_format_raw_write(&current,blk2,sizeof(blk2)));
+    CHECK(!rdx_record_format_raw_write(&current,blk3,sizeof(blk3)));
+    CHECK(open_w_calls==1 && open_rp_calls==0 && seek_calls==0);
+    CHECK(open_r_calls==4 && flush_calls==3);
+    CHECK(handles==1 && rf_raw_fp && rf_raw_offset==10000 && rf_session_offset==10000);
+    CHECK(!rf_io_users && !power_users);
+    /* Open RAW handle must block concurrent destructive/download/session ops. */
+    CHECK(rdx_record_format_erase_enter()<0);
+    CHECK(rdx_record_format_delete_acquire()<0);
+    CHECK(rdx_record_format_download_acquire()<0);
+    CHECK(rdx_record_format_cancel_empty(&current)<0);
+    CHECK(rdx_record_format_discard_short(&current)<0);
+    /* PAUSE closes the handle cleanly without losing rf_session_offset. */
+    CHECK(!rdx_record_format_raw_close());
+    CHECK(!handles && !rf_raw_fp && rf_session_offset==10000 && !rf_io_users && !power_users);
+    int flushes_after_close=flush_calls;
+    CHECK(!rdx_record_format_raw_close() && flush_calls==flushes_after_close);
+    /* RESUME opens r+ and seeks once, then appends sequentially. */
+    CHECK(!rdx_record_format_raw_write(&current,blk4,sizeof(blk4)));
+    CHECK(!rdx_record_format_raw_write(&current,blk5,sizeof(blk5)));
+    CHECK(open_w_calls==1 && open_rp_calls==1 && seek_calls==1);
+    CHECK(handles==1 && rf_raw_offset==15000 && rf_session_offset==15000);
+    CHECK(!rdx_record_format_raw_close() && !handles && !rf_raw_fp && !rf_io_users);
+    mock_file *raw=lookup(RF_ROOT "abc123.raw");
+    CHECK(raw && raw->size==15000);
+    CHECK(!memcmp(raw->data,blk1,4000) && !memcmp(raw->data+4000,blk2,4000) &&
+          !memcmp(raw->data+8000,blk3,2000) && !memcmp(raw->data+10000,blk4,4000) &&
+          !memcmp(raw->data+14000,blk5,1000));
+    u32 expected_crc=0;
+    expected_crc=rdx_util_crc32(raw->data,15000,&expected_crc);
+    CHECK(current.crc32==expected_crc);
+    CHECK(!recover() && !handles);
+    cJSON *root=read_dat(); CHECK(root && cJSON_GetArraySize(root)==1);
+    cJSON *obj=cJSON_GetArrayItem(root,0);
+    CHECK(num(obj,"size")==15000 && strtoul(cJSON_GetObjectItem(obj,"crc")->valuestring,NULL,10)==expected_crc);
+    cJSON_Delete(root);
+    /* Short recording (<4000 B): blocked while open, discarded cleanly after close. */
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1));
+    CHECK(!rdx_record_format_frame(&current,1,blk1,40));
+    CHECK(!rdx_record_format_raw_write(&current,blk1,2000));
+    CHECK(rdx_record_format_discard_short(&current)<0 && lookup(RF_ROOT "abc123.raw"));
+    CHECK(!rdx_record_format_raw_close() && !handles);
+    CHECK(!rdx_record_format_discard_short(&current));
+    CHECK(!lookup(RF_ROOT "abc123.raw") && !lookup(RF_ROOT "abc123.mta") && !rf_session_offset && !handles);
+    /* Empty existing 0-byte file may be cleanly overwritten on create. */
+    reset(); rf_service=0;
+    CHECK(!rf_write(RF_ROOT "abc123.raw","",0));
+    CHECK(!rdx_record_format_begin(&current,1));
+    CHECK(!rdx_record_format_frame(&current,1,blk1,40));
+    CHECK(!rdx_record_format_raw_write(&current,blk1,4000));
+    /* begin() while RAW handle is open must fail closed. */
+    CHECK(rdx_record_format_begin(&current,1)<0 && rf_error<0);
+    CHECK(!rdx_record_format_raw_close() && !handles && !rf_io_users);
+    return 0;
+}
+int test_persistent_raw_failures(void) {
+    /* Validation failures: before frame(), bad args, identity mismatch. */
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1));
+    CHECK(rdx_record_format_raw_write(&current,audio,40)<0 && !handles && !rf_io_users);
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(rdx_record_format_raw_write(NULL,audio,40)<0 && !handles && !rf_io_users);
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(rdx_record_format_raw_write(&current,audio,0)<0 && !handles && !rf_io_users);
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(rdx_record_format_raw_write(&current,audio,0x80000000u)<0 && !handles && !rf_io_users);
+    /* io_enter failure (service busy or PA4 power fail) on create and while open. */
+    reset(); rf_service=1;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(rdx_record_format_raw_write(&current,audio,400)<0 && !handles && !rf_io_users && !power_users);
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(!rdx_record_format_raw_write(&current,audio,400));
+    power_fail=1;
+    CHECK(rdx_record_format_raw_write(&current,audio,400)<0);
+    CHECK(!handles && !rf_raw_fp && !rf_io_users && !power_users && rf_session_offset==400);
+    /* Unexpected pre-existing non-empty file on new session must fail closed. */
+    reset(); rf_service=0;
+    CHECK(!rf_write(RF_ROOT "abc123.raw",audio,80));
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(rdx_record_format_raw_write(&current,audio,400)<0);
+    CHECK(!handles && !rf_raw_fp && !rf_io_users && !rf_session_offset && !current.crc32);
+    /* fopen("w+") failure. */
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    fail_open_w=1;
+    CHECK(rdx_record_format_raw_write(&current,audio,400)<0);
+    CHECK(!handles && !rf_raw_fp && !rf_io_users && !rf_session_offset && !current.crc32);
+    /* Short fwrite on block 2 must abort, close handle, preserve block 1 offset/CRC. */
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(!rdx_record_format_raw_write(&current,audio,400));
+    u32 crc1=current.crc32;
+    fail_write=1;
+    CHECK(rdx_record_format_raw_write(&current,audio+400,400)<0);
+    CHECK(!handles && !rf_raw_fp && !rf_io_users && rf_session_offset==400 && current.crc32==crc1);
+    /* f_flush_wbuf failure. */
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(!rdx_record_format_raw_write(&current,audio,400));
+    crc1=current.crc32; fail_flush=1;
+    CHECK(rdx_record_format_raw_write(&current,audio+400,400)<0);
+    CHECK(!handles && !rf_raw_fp && !rf_io_users && rf_session_offset==400 && current.crc32==crc1);
+    /* Readback verify fopen("r") failure. */
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(!rdx_record_format_raw_write(&current,audio,400));
+    crc1=current.crc32; fail_open_r=1;
+    CHECK(rdx_record_format_raw_write(&current,audio+400,400)<0);
+    CHECK(!handles && !rf_raw_fp && !rf_io_users && rf_session_offset==400 && current.crc32==crc1);
+    /* Silent FAT/directory sync drop caught by readback flen mismatch! */
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(!rdx_record_format_raw_write(&current,audio,400));
+    crc1=current.crc32; mock_stale_verify=1;
+    CHECK(rdx_record_format_raw_write(&current,audio+400,400)<0);
+    CHECK(!handles && !rf_raw_fp && !rf_io_users && rf_session_offset==400 && current.crc32==crc1);
+    /* Readback fclose(verify) failure. */
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(!rdx_record_format_raw_write(&current,audio,400));
+    crc1=current.crc32; fail_close_call=close_calls+1;
+    CHECK(rdx_record_format_raw_write(&current,audio+400,400)<0);
+    CHECK(!handles && !rf_raw_fp && !rf_io_users && rf_session_offset==400 && current.crc32==crc1);
+    /* Resume failures: open r+, on-disk length mismatch, fseek error. */
+    for(int mode=0;mode<3;++mode) {
+        reset(); rf_service=0;
+        CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+        CHECK(!rdx_record_format_raw_write(&current,audio,400));
+        CHECK(!rdx_record_format_raw_close() && !handles);
+        crc1=current.crc32;
+        if(mode==0) fail_open_rp=1;
+        if(mode==1) lookup(RF_ROOT "abc123.raw")->size=360;
+        if(mode==2) fail_seek=1;
+        CHECK(rdx_record_format_raw_write(&current,audio+400,400)<0);
+        CHECK(!handles && !rf_raw_fp && !rf_io_users && rf_session_offset==400 && current.crc32==crc1);
+    }
+    /* raw_close() error paths must never leak the open handle or leave io_users unbalanced. */
+    for(int mode=0;mode<3;++mode) {
+        reset(); rf_service=0;
+        CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+        CHECK(!rdx_record_format_raw_write(&current,audio,400));
+        if(mode==0) fail_close=1;
+        if(mode==1) fail_flush=1;
+        if(mode==2) rf_service=-1;
+        CHECK(rdx_record_format_raw_close()<0);
+        CHECK(!handles && !rf_raw_fp && !rf_io_users && !power_users);
+    }
+    /* Mid-session frame() fault while RAW handle is open: raw_close() still releases handle cleanly. */
+    reset(); rf_service=0;
+    CHECK(!rdx_record_format_begin(&current,1) && !rdx_record_format_frame(&current,1,audio,40));
+    CHECK(!rdx_record_format_raw_write(&current,audio,400));
+    CHECK(rdx_record_format_frame(&current,2,audio,80)<0 && rf_error<0 && handles==1);
+    CHECK(!rdx_record_format_raw_close() && !handles && !rf_raw_fp && !rf_io_users);
+    return 0;
+}
 '''
 
 def main():
@@ -1184,7 +1388,8 @@ double fabs(double);
                         'test_sn_reservation_migration', 'test_sn_reservation_full_index_and_empty',
                         'test_sn_reservation_virgin_vm',
                         'test_sn_reservation_failures_and_limit', 'test_empty_cancel', 'test_short_discard_admission',
-                        'test_short_discard_replay', 'test_sn_explicit_format_reset']
+                        'test_short_discard_replay', 'test_sn_explicit_format_reset',
+                        'test_persistent_raw_sequential_and_resume', 'test_persistent_raw_failures']
     if 'static int rf_abort_load(' in source:
         tests.append('test_abort_vm_diagnostics_preserve_data')
     else:

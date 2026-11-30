@@ -55,6 +55,7 @@ static int dut, factory, bound=1, storage_busy, cdc_busy, ux_busy, stream_ready=
 static int ota, shutdown, factory_keys, playback_stops, memory_resets, metadata, writers, storage_ends, power_wakes;
 static int writer_active, file_transfer, file_sync, file_loading, file_index, file_format;
 static int pc_refresh, file_fault, rf_error, rf_erasing, rf_service, rf_io_users, rf_command_users;
+static void *rf_raw_fp;
 static int retire_on_close, sink_close_exit;
 static int queue_fail, timer_fail, posts, replies, triggers, processes, files, saves, audio;
 static int app_queue_fail, worker_queue_fail, binding_app_posts, binding_resets, dut_resets;

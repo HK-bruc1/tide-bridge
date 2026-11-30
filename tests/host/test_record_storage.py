@@ -28,6 +28,9 @@ def main():
     assert 'RECORD_SCENE_FLASHNOTE' in (base / 'rdx_record.h').read_text(encoding='utf-8')
     assert record.count('rdx_record_storage_end();') == 2
     assert 'rdx_uxfile_raw_write(' not in record
+    assert 'rdx_uxfile_raw_write(' not in source
+    assert 'rdx_record_format_raw_write(' in source
+    assert 'rdx_record_format_raw_close(' in source
     assert 'rdx_record_format_frame(' not in record
     starts = re.findall(r'int rdx_record_run_init\(void\)\s*\{.*?\n\}', record, re.S)
     assert len(starts) == 2
@@ -48,7 +51,7 @@ typedef int OS_SEM;
 #define printf(...) ((void)0)
 #define OS_ENTER_CRITICAL() (++locked)
 #define OS_EXIT_CRITICAL() (--locked)
-static int locked, bad, faults, status, meta_fail, fail_write, writes, full_stops, space_error;
+static int locked, bad, faults, status, meta_fail, fail_write, fail_close, writes, closes, full_stops, space_error;
 static u32 space_bytes;
 static int io_users, io_enters, service_busy;
 static u32 meta_calls, saved_len, ticks, stall_frames, seq, expected, frame_len;
@@ -89,7 +92,8 @@ int rdx_record_format_frame(void *file, u8 format, const u8 *data, u32 len) {
     if (meta_fail) return -1;
     return 0;
 }
-int rdx_uxfile_raw_write(u8*, u32, u8);
+int rdx_record_format_raw_write(void*, const u8*, u32);
+int rdx_record_format_raw_close(void);
 '''
     tests = r'''
 #define CHECK(x) do {if (!(x)) return __LINE__;} while(0)
@@ -112,8 +116,8 @@ static int push(void) {
     memset(input,0xff,sizeof(input));
     return ret;
 }
-int rdx_uxfile_raw_write(u8 *data,u32 len,u8 scene) {
-    if (locked || inside_push || !meta_calls || scene!=7 || !len || len>8000) bad=1;
+int rdx_record_format_raw_write(void *file, const u8 *data, u32 len) {
+    if (locked || inside_push || file!=(void*)1 || !meta_calls || !len || len>8000) bad=1;
     ++writes;
     if (inject) {
         inject=0;
@@ -127,11 +131,16 @@ int rdx_uxfile_raw_write(u8 *data,u32 len,u8 scene) {
     }
     saved_len+=len;
     space_bytes = space_bytes > len ? space_bytes-len : 0;
-    return writes%2 ? 0 : 7; /* nonnegative library status, not byte count */
+    return 0;
+}
+int rdx_record_format_raw_close(void) {
+    if (locked || inside_push) bad=1;
+    ++closes;
+    return fail_close ? -1 : 0;
 }
 static int reset(u8 format) {
     memset(&rs,0,sizeof(rs));
-    locked=bad=faults=status=meta_fail=fail_write=writes=0;
+    locked=bad=faults=status=meta_fail=fail_write=fail_close=writes=closes=0;
     full_stops=space_error=0; space_bytes=100000000;
     io_users=service_busy=0;
     meta_calls=saved_len=ticks=stall_frames=seq=expected=inside_push=inject=meta_inject=0;
@@ -146,14 +155,14 @@ int test_storage(void) {
         /* Two hours plus a non-block-aligned tail, and many ring wraps. */
         for (u32 i=0;i<360013;++i) {CHECK(!push()); step();}
         CHECK(!rdx_record_storage_end());
-        CHECK(saved_len==seq*frame_len && rs.accepted==rs.persisted);
+        CHECK(closes==1 && saved_len==seq*frame_len && rs.accepted==rs.persisted);
         CHECK(!bad && !faults && !rs.active && !rs.count);
         u32 before=saved_len;
-        CHECK(!rdx_record_storage_end() && saved_len==before);
+        CHECK(!rdx_record_storage_end() && saved_len==before && closes==1);
         /* Resume same archive with a fresh sink generation. */
         CHECK(!rdx_record_storage_begin(43,7,format));
         CHECK(!push()); CHECK(!rdx_record_storage_end());
-        CHECK(saved_len==before+frame_len && !bad);
+        CHECK(closes==2 && saved_len==before+frame_len && !bad);
         rdx_record_storage_destroy(); CHECK(!rs.created);
     }
     /* Block the writer for 220ms and 2s while audio keeps enqueueing. */
@@ -192,10 +201,15 @@ int test_storage(void) {
     CHECK(!reset(2)); fail_write=1;
     CHECK(!push()); CHECK(rdx_record_storage_end()<0);
     CHECK(writes==1 && !saved_len && status<0 && !bad);
+    /* RAW close failure at end must latch storage fault and reject future starts. */
+    CHECK(!reset(1)); fail_close=1;
+    CHECK(!push()); CHECK(rdx_record_storage_end()<0);
+    CHECK(writes==1 && closes==1 && saved_len==40 && rs.error==-24 && status<0 && faults==1 && !bad);
+    CHECK(rdx_record_storage_admit()<0 && rdx_record_storage_begin(45,7,1)<0);
     /* Metadata failure prevents any RAW output, including tail. */
     CHECK(!reset(1)); meta_fail=1;
     CHECK(!push()); CHECK(rdx_record_storage_end()<0);
-    CHECK(!writes && !saved_len && status<0 && !bad);
+    CHECK(!writes && closes==1 && !saved_len && status<0 && !bad);
     CHECK(!reset(1));
     CHECK(rdx_record_storage_push(input,79)<0);
     CHECK(rdx_record_storage_end()<0 && !writes && status<0);

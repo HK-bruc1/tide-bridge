@@ -90,11 +90,12 @@ static int rs_flush(void)
 {
     if (!rs.block_len || rs.io_failed) return rs.io_failed ? -1 : 0;
     u32 start = sys_timer_get_ms();
-    int ret = rdx_uxfile_raw_write(rs.block, rs.block_len, rs.scene);
+    int ret = rdx_record_format_raw_write(rdx_uxfile_get_operateFile_info(),
+                                          rs.block, rs.block_len);
     u32 elapsed = sys_timer_get_ms() - start;
     if (elapsed > rs.max_write_ms) rs.max_write_ms = elapsed;
-    /* The library returns status, not a byte count. Never retry a possibly
-     * partially written block: doing so would duplicate the RAW prefix. */
+    /* Never retry a possibly partially written block: doing so would
+     * duplicate the RAW prefix. */
     if (ret < 0) {
         rs.io_failed = 1;
         rs.error = -24;
@@ -144,6 +145,13 @@ static void rs_service(void)
     OS_EXIT_CRITICAL();
     if (finish) {
         rs_flush();
+        if (rdx_record_format_raw_close()) {
+            if (!rs.io_failed) {
+                rs.io_failed = 1;
+                if (!rs.error) rs.error = -24;
+                translation_ear_recoder_storage_fault();
+            }
+        }
         /* On overload, still persist every previously accepted frame before
          * latching the admission/storage fence error. No false success. */
         if (rs.error) rdx_record_format_storage_fault();

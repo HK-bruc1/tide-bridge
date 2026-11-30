@@ -50,6 +50,11 @@ typedef struct {
 } rf_entry;
 
 static rf_meta rf_current;
+static FILE *rf_raw_fp;
+static u32 rf_raw_sn;
+static u32 rf_raw_offset;
+static u32 rf_session_offset;
+static char rf_raw_name[12];
 static volatile int rf_error;
 static u8 rf_boot_started;
 static volatile int rf_service = 1;
@@ -99,6 +104,7 @@ int rdx_record_format_erase_enter(void)
     if (rdx_app_format_is_busy() || rdx_record_storage_active()) return -1;
     local_irq_disable();
     int busy = rf_erasing || rf_service > 0 || rf_io_users || rf_command_users || rf_download ||
+               rf_raw_fp != NULL ||
                rdx_record_storage_active() ||
                rdx_factory_audio_file_busy();
     if (!busy) {
@@ -120,6 +126,7 @@ void rdx_record_format_erased(void)
     rf_boot_started = 0;
     rf_error = 0;
     memset(&rf_current, 0, sizeof(rf_current));
+    rf_session_offset = 0;
     rf_deleted_name[0] = 0;
     rf_serial_max = 0;
     rf_serial_ready = 0;
@@ -181,7 +188,8 @@ int rdx_record_format_io_enter(void)
 int rdx_record_format_delete_acquire(void)
 {
     local_irq_disable();
-    int blocked = rdx_record_format_service_status() || rf_error || rf_io_users;
+    int blocked = rdx_record_format_service_status() || rf_error || rf_io_users ||
+                  rf_raw_fp != NULL;
     if (!blocked) {
         rf_service = 1;
         ++rf_io_users;
@@ -267,7 +275,8 @@ int rdx_record_format_download_acquire(void)
 {
     local_irq_disable();
     int blocked = rf_error || rf_erasing || rf_service || rf_download ||
-                  rf_io_users || rf_command_users || rdx_factory_audio_file_busy();
+                  rf_io_users || rf_command_users || rf_raw_fp != NULL ||
+                  rdx_factory_audio_file_busy();
     if (!blocked) rf_download = 1;
     local_irq_enable();
     return blocked ? -1 : 0;
@@ -393,12 +402,13 @@ static int rf_save_meta(rf_meta *meta)
 
 int rdx_record_format_begin(const uxfile_data_t *file, u8 format)
 {
-    if (!file || !file->sn || !rf_frame_bytes(format) ||
+    if (rf_raw_fp || !file || !file->sn || !rf_frame_bytes(format) ||
         !rf_name_valid(file->filename)) {
         return rf_fail();
     }
     rf_error = 0; /* 上一次会话的失败不得影响新会话。 */
     memset(&rf_current, 0, sizeof(rf_current));
+    rf_session_offset = 0;
     rf_current.magic = RF_MAGIC;
     rf_current.sn = file->sn;
     rf_current.start = file->start_time;
@@ -411,7 +421,7 @@ int rdx_record_format_begin(const uxfile_data_t *file, u8 format)
 
 int rdx_record_format_cancel_empty(const uxfile_data_t *file)
 {
-    if (rf_error || rdx_record_storage_active()) return -1;
+    if (rf_error || rf_raw_fp || rdx_record_storage_active()) return -1;
     if (!file || !rf_current.sn || rf_current.magic != RF_MAGIC ||
         file->sn != rf_current.sn || strcmp(file->filename, rf_current.name) ||
         file->start_time != rf_current.start || file->record_scene != rf_current.scene ||
@@ -421,6 +431,7 @@ int rdx_record_format_cancel_empty(const uxfile_data_t *file)
      * 此处不执行文件 IO，不能仅凭 RAW 缺失就丢弃已有数据的会话。 */
     printf("[REC_FORMAT] cancel empty sn=%u name=%s\n", file->sn, file->filename);
     memset(&rf_current, 0, sizeof(rf_current));
+    rf_session_offset = 0;
     return 1;
 }
 
@@ -442,6 +453,178 @@ int rdx_record_format_frame(const uxfile_data_t *file, u8 format,
         printf("[REC_FORMAT] pinned sn=%u format=%u frame=%u\n",
                file->sn, format, len);
     }
+    return 0;
+}
+
+static void rf_raw_abort_close(void)
+{
+    if (!rf_raw_fp) return;
+    FILE *fp = rf_raw_fp;
+    rf_raw_fp = NULL;
+    rf_raw_sn = 0;
+    rf_raw_offset = 0;
+    rf_raw_name[0] = 0;
+    fclose(fp);
+}
+
+int rdx_record_format_raw_close(void)
+{
+    if (!rf_raw_fp) return 0;
+    int entered = !rdx_record_format_io_enter();
+    FILE *fp = rf_raw_fp;
+    u32 sn = rf_raw_sn;
+    u32 offset = rf_raw_offset;
+    char name[12];
+    strcpy(name, rf_raw_name);
+    rf_raw_fp = NULL;
+    rf_raw_sn = 0;
+    rf_raw_offset = 0;
+    rf_raw_name[0] = 0;
+    int closed = fclose(fp);
+    int flushed = f_flush_wbuf(RF_ROOT);
+    if (entered) rdx_record_format_io_leave();
+    int ret = (!entered || closed || flushed) ? -1 : 0;
+    printf("[REC_RAW] close sn=%u name=%s offset=%u closed=%d flushed=%d entered=%d ret=%d\n",
+           sn, name, offset, closed, flushed, entered, ret);
+    return ret;
+}
+
+int rdx_record_format_raw_write(uxfile_data_t *file, const u8 *data, u32 len)
+{
+    if (rf_error || !file || !data || !len || len > 0x7fffffffu ||
+        rf_current.magic != RF_MAGIC || rf_current.ready != 1 ||
+        rf_current.sn != file->sn || strcmp(rf_current.name, file->filename)) {
+        if (rf_raw_fp) {
+            int entered = !rdx_record_format_io_enter();
+            rf_raw_abort_close();
+            if (entered) rdx_record_format_io_leave();
+        }
+        return rf_fail();
+    }
+    if (rdx_record_format_io_enter()) {
+        printf("[REC_RAW] error stage=io_enter sn=%u name=%s offset=%u len=%u\n",
+               file->sn, rf_current.name, rf_session_offset, len);
+        rf_raw_abort_close();
+        return rf_fail();
+    }
+    wdt_clear();
+    char path[40];
+    rf_path(path, rf_current.name, 0);
+    if (!rf_raw_fp) {
+        if (!rf_session_offset) {
+            FILE *probe = fopen(path, "r");
+            if (probe) {
+                u32 existing = (u32)flen(probe);
+                int pclosed = fclose(probe);
+                if (pclosed || existing) {
+                    printf("[REC_RAW] error stage=open_exists sn=%u name=%s size=%u closed=%d\n",
+                           file->sn, rf_current.name, existing, pclosed);
+                    rdx_record_format_io_leave();
+                    return rf_fail();
+                }
+            }
+            FILE *fp = fopen(path, "w+");
+            if (!fp) {
+                printf("[REC_RAW] error stage=open_create sn=%u name=%s\n",
+                       file->sn, rf_current.name);
+                rdx_record_format_io_leave();
+                return rf_fail();
+            }
+            u32 created_size = (u32)flen(fp);
+            if (created_size) {
+                fclose(fp);
+                printf("[REC_RAW] error stage=create_nonempty sn=%u name=%s size=%u\n",
+                       file->sn, rf_current.name, created_size);
+                rdx_record_format_io_leave();
+                return rf_fail();
+            }
+            rf_raw_fp = fp;
+            rf_raw_sn = file->sn;
+            rf_raw_offset = 0;
+            strcpy(rf_raw_name, rf_current.name);
+            printf("[REC_RAW] open mode=create sn=%u name=%s offset=0\n",
+                   rf_raw_sn, rf_raw_name);
+        } else {
+            FILE *fp = fopen(path, "r+");
+            if (!fp) {
+                printf("[REC_RAW] error stage=open_resume sn=%u name=%s offset=%u\n",
+                       file->sn, rf_current.name, rf_session_offset);
+                rdx_record_format_io_leave();
+                return rf_fail();
+            }
+            u32 disk_size = (u32)flen(fp);
+            if (disk_size != rf_session_offset || fseek(fp, rf_session_offset, SEEK_SET)) {
+                fclose(fp);
+                printf("[REC_RAW] error stage=resume_seek sn=%u name=%s expected=%u actual=%u\n",
+                       file->sn, rf_current.name, rf_session_offset, disk_size);
+                rdx_record_format_io_leave();
+                return rf_fail();
+            }
+            rf_raw_fp = fp;
+            rf_raw_sn = file->sn;
+            rf_raw_offset = rf_session_offset;
+            strcpy(rf_raw_name, rf_current.name);
+            printf("[REC_RAW] open mode=resume sn=%u name=%s offset=%u\n",
+                   rf_raw_sn, rf_raw_name, rf_raw_offset);
+        }
+    } else if (rf_raw_sn != file->sn || strcmp(rf_raw_name, rf_current.name) ||
+               rf_raw_offset != rf_session_offset) {
+        printf("[REC_RAW] error stage=handle_mismatch sn=%u/%u name=%s/%s offset=%u/%u\n",
+               rf_raw_sn, file->sn, rf_raw_name, rf_current.name, rf_raw_offset, rf_session_offset);
+        rf_raw_abort_close();
+        rdx_record_format_io_leave();
+        return rf_fail();
+    }
+    if (len > 0xffffffffu - rf_raw_offset) {
+        printf("[REC_RAW] error stage=overflow sn=%u name=%s offset=%u len=%u\n",
+               file->sn, rf_current.name, rf_raw_offset, len);
+        rf_raw_abort_close();
+        rdx_record_format_io_leave();
+        return rf_fail();
+    }
+    u32 expected_offset = rf_raw_offset + len;
+    u32 t0 = (u32)jiffies_msec();
+    int written = fwrite((void *)data, 1, len, rf_raw_fp);
+    u32 t1 = (u32)jiffies_msec();
+    if (written != (int)len) {
+        printf("[REC_RAW] error stage=write sn=%u name=%s offset=%u len=%u written=%d\n",
+               file->sn, rf_current.name, rf_raw_offset, len, written);
+        rf_raw_abort_close();
+        rdx_record_format_io_leave();
+        return rf_fail();
+    }
+    int flushed = f_flush_wbuf(RF_ROOT);
+    if (flushed) {
+        printf("[REC_RAW] error stage=flush sn=%u name=%s offset=%u len=%u ret=%d\n",
+               file->sn, rf_current.name, rf_raw_offset, len, flushed);
+        rf_raw_abort_close();
+        rdx_record_format_io_leave();
+        return rf_fail();
+    }
+    FILE *verify = fopen(path, "r");
+    if (!verify) {
+        printf("[REC_RAW] error stage=verify_open sn=%u name=%s offset=%u expected=%u\n",
+               file->sn, rf_current.name, rf_raw_offset, expected_offset);
+        rf_raw_abort_close();
+        rdx_record_format_io_leave();
+        return rf_fail();
+    }
+    u32 disk_size = (u32)flen(verify);
+    int vclosed = fclose(verify);
+    u32 t2 = (u32)jiffies_msec();
+    if (vclosed || disk_size != expected_offset) {
+        printf("[REC_RAW] error stage=verify_size sn=%u name=%s expected=%u actual=%u closed=%d\n",
+               file->sn, rf_current.name, expected_offset, disk_size, vclosed);
+        rf_raw_abort_close();
+        rdx_record_format_io_leave();
+        return rf_fail();
+    }
+    rf_raw_offset = expected_offset;
+    rf_session_offset = expected_offset;
+    file->crc32 = rdx_util_crc32((u8 *)data, len, &file->crc32);
+    printf("[REC_RAW] commit offset=%u len=%u write_ms=%u verify_ms=%u crc=%u\n",
+           rf_raw_offset, len, t1 - t0, t2 - t1, file->crc32);
+    rdx_record_format_io_leave();
     return 0;
 }
 
@@ -960,7 +1143,7 @@ static int rf_discard_replay(void)
  * an intentionally discarded recording into a recovery-only MTA entry. */
 int rdx_record_format_discard_short(const uxfile_data_t *file)
 {
-    if (!file || !file->sn || !rf_name_valid(file->filename) ||
+    if (rf_raw_fp || !file || !file->sn || !rf_name_valid(file->filename) ||
         file->sn != rf_current.sn || strcmp(file->filename, rf_current.name)) return -1;
     char path[40];
     rf_path(path, file->filename, 0);
@@ -986,6 +1169,7 @@ int rdx_record_format_discard_short(const uxfile_data_t *file)
     mark.hash = rf_hash(&mark, sizeof(mark) - sizeof(mark.hash));
     if (rf_write(RF_DISCARD, &mark, sizeof(mark)) || rf_discard_replay()) return rf_fail();
     memset(&rf_current, 0, sizeof(rf_current));
+    rf_session_offset = 0;
     return 0;
 }
 

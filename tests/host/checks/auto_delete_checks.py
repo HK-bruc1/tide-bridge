@@ -55,6 +55,7 @@ void test_free(void *p) {
 #define free test_free
 #define printf(...) ((void)0)
 static int irq, rf_service, rf_error, rf_io_users, power, power_fail;
+static void *rf_raw_fp;
 static int timer, clock_hold, post_fail, complete_post_fail=1, delete_calls;
 static int short_read, read_fail, enqueue_fail, ota, record_run=1;
 static int flush_result, delete_result, reload_result, drop_during_scan;

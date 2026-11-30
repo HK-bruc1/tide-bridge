@@ -690,4 +690,18 @@ Assert-Contract 'RECORD_SESSION_LIFETIME' (
     (Test-TokensInOrder $RecordSink @('static int sink_dev1_ioc_stop', 'if (hdl->started)', 'hdl->started = 0;', 'return sink_dev1_exit(hdl);')) -and
     $RecordSink -match 'sink_dev1_ioc_stop\(\(struct sink_dev1_hdl \*\)node->private_data\);'
 ) 'Session identity survives audio restarts; every started node exits once, including failed-init and release paths'
+$LibSysCfg = Read-RepoFile $RepoRoot 'SDK/apps/earphone/log_config/lib_system_config.c'
+$RdxFormat = Read-RepoFile $RepoRoot 'SDK/apps/common/third_party_profile/rdx_protocol/rdx_record_format.c'
+$RawWriteFn = Get-SourceSlice $RdxFormat 'int rdx_record_format_raw_write(' 'static void rf_cooperate('
+Assert-Contract 'RECORD_PERSISTENT_RAW_WRITER' (
+    $LibSysCfg -match 'const int FATFS_SUPPORT_WRITE_SAVE_MEANTIME\s*=\s*1;' -and
+    $RdxStorage -notmatch 'rdx_uxfile_raw_write\(' -and
+    $RdxStorage -match 'rdx_record_format_raw_write\(rdx_uxfile_get_operateFile_info\(\),[\s\r\n]*rs\.block,\s*rs\.block_len\)' -and
+    $RdxStorage -match 'rdx_record_format_raw_close\(\)' -and
+    (Test-TokensInOrder $RawWriteFn @('rdx_record_format_io_enter()', 'fwrite(', 'f_flush_wbuf(RF_ROOT)', 'fopen(path, "r")', 'flen(verify)', 'fclose(verify)', 'rf_raw_offset = expected_offset;', 'rf_session_offset = expected_offset;', 'rdx_util_crc32(', 'rdx_record_format_io_leave()')) -and
+    $RdxFormat -match 'int rdx_record_format_raw_close\(void\)' -and
+    $RdxFormat -match '(?s)int rdx_record_format_begin\(.*?if \(rf_raw_fp \|\|' -and
+    $RdxFormat -match '(?s)int rdx_record_format_cancel_empty\(.*?if \(rf_error \|\| rf_raw_fp \|\|' -and
+    $RdxFormat -match '(?s)int rdx_record_format_discard_short\(.*?if \(rf_raw_fp \|\|'
+) 'Persistent sequential RAW writer must sync directory size on write, flush FAT and read back on-disk length before committing offset/CRC, close on session end, and block concurrent file ops while open'
 Write-Host 'T2620 product contracts passed.'
