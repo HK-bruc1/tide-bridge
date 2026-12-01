@@ -27,6 +27,7 @@ void *memset(void *, int, size_t);
 void *memcpy(void *, const void *, size_t);
 int memcmp(const void *,const void *,size_t);
 int strcmp(const char *,const char *);
+int strncmp(const char *,const char *,size_t);
 #define true 1
 #define false 0
 #define NULL ((void *)0)
@@ -39,11 +40,20 @@ int strcmp(const char *,const char *);
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
 #define THIRD_PARTY_PROTOCOLS_SEL 1
 #define RDX_EN 1
+#define CONFIG_DEBUG_ENABLE 1
+#define TCFG_T2620_KEY_TRACE_ENABLE 1
 #define TCFG_RDX_HOGP_ENABLE 1
 #define APP_BLE_NO_ERROR 0
 #define MSG_FROM_KEY 1
 #define TCFG_MAX_HOLD_SEC ((KEY_ACTION_HOLD_8SEC << 8) | 8)
 static int irq_depth, in_irq, context_errors;
+static int scan_logs, gesture_logs;
+static void key_diag_log(const char *format, ...) {
+    if (irq_depth) ++context_errors;
+    if (!strncmp(format, "[KEY_SCAN]", sizeof("[KEY_SCAN]") - 1)) ++scan_logs;
+    if (!strncmp(format, "[KEY_GESTURE]", sizeof("[KEY_GESTURE]") - 1)) ++gesture_logs;
+}
+#define printf key_diag_log
 #define local_irq_disable() (++irq_depth)
 #define local_irq_enable() (--irq_depth)
 #define cpu_irq_disabled() (irq_depth != 0)
@@ -295,6 +305,23 @@ static void boot(int online) {
 }
 static void reconnect(void) {
     rdx_hogp_input_invalidate(); ready=1; route=2; ++s_hid_epoch; tick();
+}
+int test_key_diagnostics_log_stable_transitions(void) {
+    boot(0);
+    scan_logs=gesture_logs=0;
+    raw_key=KEY_IO_NUM0;
+    key_driver_scan(&ops);
+    sample(NO_KEY);
+    CHECK(!scan_logs && !gesture_logs);
+    sample(KEY_IO_NUM0);
+    key_driver_scan(&ops);
+    CHECK(scan_logs==1 && !gesture_logs);
+    sample(NO_KEY); settle();
+    CHECK(scan_logs==2 && gesture_logs==1);
+    filtered=1;
+    sample(KEY_IO_NUM0); sample(KEY_IO_NUM4); sample(NO_KEY); settle();
+    CHECK(scan_logs==5 && gesture_logs==1 && !context_errors);
+    return 0;
 }
 int test_plain_key_query_tracks_active_map(void) {
     boot(1);

@@ -12,13 +12,17 @@
 
 #if TCFG_DIP_SWITCH_POWER_ENABLE
 #include "rdx_dip_switch.h"
+#if TCFG_IOKEY_ENABLE
+#include "system/init.h"
+#endif
 #endif
 
 void key_active_set(u8 port);
 
-#if !TCFG_DIP_SWITCH_POWER_ENABLE
+#if !TCFG_DIP_SWITCH_POWER_ENABLE || TCFG_IOKEY_ENABLE
 static void key_wakeup_callback(P33_IO_WKUP_EDGE edge)
 {
+    (void)edge;
     key_active_set(0);
 }
 #endif
@@ -27,10 +31,11 @@ static struct _p33_io_wakeup_config port0 = {
     .pullup_down_mode = PORT_INPUT_PULLUP_10K,
     .filter      		= PORT_FLT_DISABLE,
     .edge               = FALLING_EDGE,
-    .gpio               = IO_PORTB_01,
 #if TCFG_DIP_SWITCH_POWER_ENABLE
+    .gpio               = TCFG_DIP_SWITCH_POWER_IO,
     .callback			= rdx_dip_switch_p33_irq,
 #else
+    .gpio               = IO_PORTB_01,
     .callback			= key_wakeup_callback,
 #endif
 };
@@ -61,3 +66,59 @@ void key_wakeup_init()
     p33_io_wakeup_port_init(&port0);
     p33_io_wakeup_enable(port0.gpio, 1);
 }
+
+#if TCFG_DIP_SWITCH_POWER_ENABLE && TCFG_IOKEY_ENABLE
+static const struct iokey_platform_data *iokey_wakeup_data;
+
+static void key_wakeup_iokey_configure(bool enable)
+{
+    if (!iokey_wakeup_data || !iokey_wakeup_data->enable) {
+        return;
+    }
+
+    for (int index = 0; index < iokey_wakeup_data->num; index++) {
+        const struct iokey_port *key = &iokey_wakeup_data->port[index];
+        if (key->connect_way != ONE_PORT_TO_LOW) {
+            continue;
+        }
+        u32 gpio = key->key_type.one_io.port;
+        if (gpio == TCFG_DIP_SWITCH_POWER_IO) {
+            continue;
+        }
+#if TCFG_IO_MULTIPLEX_WITH_SD == ENABLE
+        if (gpio == TCFG_MULTIPLEX_PORT) {
+            continue;
+        }
+#endif
+        if (!enable) {
+            p33_io_wakeup_port_uninit(gpio);
+            continue;
+        }
+
+        const struct _p33_io_wakeup_config config = {
+            .gpio = gpio,
+            .pullup_down_mode = PORT_INPUT_PULLUP_10K,
+            .filter = PORT_FLT_DISABLE,
+            .edge = FALLING_EDGE,
+            .callback = key_wakeup_callback,
+        };
+        p33_io_wakeup_port_init(&config);
+        p33_io_wakeup_enable(gpio, 1);
+    }
+}
+
+void key_wakeup_iokey_start(void)
+{
+    if (!iokey_wakeup_data) {
+        iokey_wakeup_data = get_iokey_platform_data();
+        key_wakeup_iokey_configure(true);
+    }
+}
+
+static void key_wakeup_iokey_stop(void)
+{
+    key_wakeup_iokey_configure(false);
+}
+
+platform_uninitcall(key_wakeup_iokey_stop);
+#endif

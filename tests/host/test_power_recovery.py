@@ -275,6 +275,99 @@ for pc in (0, 1):
     run_c_checks(path, checks)
 print('DIP event scheduling: 12 scenarios x MSC off/on passed; no idle system timer or empty app_core dispatch.')
 
+wakeup_defines = r'''
+#define TCFG_DIP_SWITCH_POWER_ENABLE 1
+#define TCFG_DIP_SWITCH_POWER_IO 17u
+#define TCFG_IOKEY_ENABLE 1
+#define ENABLE 1
+#define TCFG_IO_MULTIPLEX_WITH_SD 1
+#define TCFG_MULTIPLEX_PORT 40u
+#define sec(section)
+typedef unsigned int u32;
+typedef unsigned char u8;
+typedef _Bool bool;
+#define true 1
+#define false 0
+enum gpio_mode { PORT_INPUT_PULLUP_10K };
+'''
+wakeup_stubs = r'''
+static const u32 business_pins[] = {103, 18, 104, 20, 34};
+static const struct iokey_port keys[] = {
+    {{.one_io = {103}}, ONE_PORT_TO_LOW},
+    {{.one_io = {18}}, ONE_PORT_TO_LOW},
+    {{.one_io = {104}}, ONE_PORT_TO_LOW},
+    {{.one_io = {20}}, ONE_PORT_TO_LOW},
+    {{.one_io = {34}}, ONE_PORT_TO_LOW},
+    {{.one_io = {TCFG_DIP_SWITCH_POWER_IO}}, ONE_PORT_TO_LOW},
+    {{.one_io = {TCFG_MULTIPLEX_PORT}}, ONE_PORT_TO_LOW},
+    {{.one_io = {19}}, ONE_PORT_TO_HIGH},
+    {{.two_io = {21, 22}}, DOUBLE_PORT_TO_IO},
+};
+static const struct iokey_platform_data data = {
+    .enable = 1, .num = sizeof(keys) / sizeof(keys[0]), .port = keys,
+};
+static struct _p33_io_wakeup_config ports[256];
+static u8 armed[256];
+static unsigned int registered, removed, scan_activity;
+static bool s_business_mode_entered;
+const struct iokey_platform_data *get_iokey_platform_data(void) { return &data; }
+void rdx_dip_switch_wake(void) {}
+void rdx_dip_switch_p33_irq(P33_IO_WKUP_EDGE edge) {}
+void key_active_set(u8 port) { if (port == 0) ++scan_activity; }
+void p33_io_wakeup_port_init(const struct _p33_io_wakeup_config *config) {
+    ports[config->gpio] = *config;
+    ++registered;
+}
+void p33_io_wakeup_enable(u32 gpio, u32 enable) { armed[gpio] = enable && ports[gpio].callback; }
+void p33_io_wakeup_port_uninit(u32 gpio) {
+    armed[gpio] = 0;
+    ports[gpio].callback = 0;
+    ++removed;
+}
+'''
+wakeup_tests = r'''
+#define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+int test_business_key_wake(void) {
+    u32 dip_gpio = TCFG_DIP_SWITCH_POWER_IO;
+    key_wakeup_init();
+    CHECK(registered == 1 && armed[dip_gpio] && ports[dip_gpio].callback == rdx_dip_switch_p33_irq);
+    __uninitcall_key_wakeup_iokey_stop();
+    CHECK(removed == 0 && armed[dip_gpio]);
+    armed[229] = 1;
+    rdx_dip_switch_note_business_mode();
+    rdx_dip_switch_note_business_mode();
+    CHECK(s_business_mode_entered && registered == 6 && scan_activity == 0);
+    for (unsigned int index = 0; index < sizeof(business_pins) / sizeof(business_pins[0]); ++index) {
+        u32 pin = business_pins[index];
+        CHECK(armed[pin] && ports[pin].edge == FALLING_EDGE && ports[pin].filter == PORT_FLT_DISABLE);
+        CHECK(ports[pin].pullup_down_mode == PORT_INPUT_PULLUP_10K);
+        ports[pin].callback(FALLING_EDGE);
+    }
+    CHECK(scan_activity == 5 && ports[dip_gpio].callback == rdx_dip_switch_p33_irq);
+    CHECK(!armed[TCFG_MULTIPLEX_PORT] && !armed[19] && !armed[21]);
+    __uninitcall_key_wakeup_iokey_stop();
+    CHECK(removed == 5 && armed[dip_gpio] && armed[229]);
+    for (unsigned int index = 0; index < sizeof(business_pins) / sizeof(business_pins[0]); ++index) {
+        CHECK(!armed[business_pins[index]]);
+    }
+    return 0;
+}
+'''
+wakeup_src = (
+    'SDK/interface/driver/power/power_wakeup.h',
+    'SDK/apps/common/device/key/iokey.h',
+    'SDK/interface/system/init.h',
+    'SDK/cpu/br28/power/key_wakeup.c',
+)
+wakeup_src = [re.sub(r'^#include.*\n', '', (ROOT / name).read_text(encoding='utf-8'), flags=re.M)
+              for name in wakeup_src]
+path = path.with_name('key_wakeup.c')
+path.write_text('\n'.join([wakeup_defines, *wakeup_src[:3], wakeup_stubs, wakeup_src[3],
+                           function(source, 'rdx_dip_switch_note_business_mode'), wakeup_tests]),
+                encoding='utf-8')
+run_c_checks(path, ['test_business_key_wake'])
+print('P33 key wake: five business pins arm once, dispatch scan activity and release on soft-off.')
+
 # 同时执行实际 JL 电源入口与 idle 收尾，避免仅测拨码模块漏掉普通关机回归。
 power = (ROOT / 'SDK/apps/earphone/mode/bt/poweroff.c').read_text(encoding='utf-8')
 idle = (ROOT / 'SDK/apps/earphone/mode/idle/idle.c').read_text(encoding='utf-8')

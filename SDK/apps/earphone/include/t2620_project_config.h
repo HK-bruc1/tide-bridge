@@ -299,6 +299,11 @@
 #define TCFG_RDX_HOGP_ENABLE                      1
 #endif
 
+/* 按键诊断：[KEY_SCAN] 和 [KEY_GESTURE]；关闭后不影响其他串口日志。 */
+#ifndef TCFG_T2620_KEY_TRACE_ENABLE
+#define TCFG_T2620_KEY_TRACE_ENABLE               1
+#endif
+
 /* 联调时打印 RDX App 下行 ATT 命令；量产版本可在本覆盖层关闭。 */
 #ifndef TCFG_RDX_APP_RX_TRACE_ENABLE
 #define TCFG_RDX_APP_RX_TRACE_ENABLE              1

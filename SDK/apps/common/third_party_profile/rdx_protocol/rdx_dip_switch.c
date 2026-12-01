@@ -21,6 +21,10 @@
 #include "rdx_ble_entry.h"
 #include "rdx_cache_flush.h"
 
+#if TCFG_IOKEY_ENABLE
+void key_wakeup_iokey_start(void);
+#endif
+
 static volatile bool s_init_done;
 static volatile bool s_business_mode_entered;
 static volatile u8 s_shutdown_pending;
@@ -124,6 +128,9 @@ int rdx_dip_switch_shutdown_pending(void)
 void rdx_dip_switch_note_business_mode(void)
 {
     s_business_mode_entered = true;
+#if TCFG_IOKEY_ENABLE
+    key_wakeup_iokey_start();
+#endif
     rdx_dip_switch_wake();
 }
 

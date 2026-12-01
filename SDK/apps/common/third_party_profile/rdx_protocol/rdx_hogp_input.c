@@ -149,6 +149,12 @@ void rdx_hogp_input_scan(u8 type, u8 previous, u8 current, u8 filtered)
     struct input_event event = {0};
     if (type != KEY_DRIVER_TYPE_IO) return;
     if (previous != current && (product_key(previous) || product_key(current))) {
+#if CONFIG_DEBUG_ENABLE && TCFG_T2620_KEY_TRACE_ENABLE
+        const char *edge = previous == NO_KEY ? "DOWN" :
+                           current == NO_KEY ? "UP" : "SWITCH";
+        printf("[KEY_SCAN] %s %u->%u filtered=%u ms=%u\n",
+               edge, previous, current, filtered, (u32)jiffies_to_msecs(jiffies));
+#endif
         if (!filtered || current == NO_KEY)
             rdx_ble_entry_key(product_key(current) && !filtered);
     }
@@ -405,6 +411,13 @@ static void local_service(void)
                 continue;
             }
         }
+#if CONFIG_DEBUG_ENABLE && TCFG_T2620_KEY_TRACE_ENABLE
+        if (event.key.event == KEY_ACTION_CLICK || event.key.event == KEY_ACTION_DOUBLE_CLICK) {
+            printf("[KEY_GESTURE] %s key=%u usage=0x%02x ms=%u\n",
+                   event.key.event == KEY_ACTION_CLICK ? "CLICK" : "DOUBLE_CLICK",
+                   event.key.value, event.cycle.usage, event.key.tmr);
+        }
+#endif
         rdx_app_local_key_gesture(&event.key, &event.cycle);
     }
 }
