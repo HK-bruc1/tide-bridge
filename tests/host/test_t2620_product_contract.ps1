@@ -695,6 +695,7 @@ $RdxFormat = Read-RepoFile $RepoRoot 'SDK/apps/common/third_party_profile/rdx_pr
 $RawWriteFn = Get-SourceSlice $RdxFormat 'int rdx_record_format_raw_write(' 'static void rf_cooperate('
 Assert-Contract 'RECORD_PERSISTENT_RAW_WRITER' (
     $LibSysCfg -match 'const int FATFS_SUPPORT_WRITE_SAVE_MEANTIME\s*=\s*1;' -and
+    $RdxStorage -match '#define RS_BLOCK_BYTES 10240' -and
     $RdxStorage -notmatch 'rdx_uxfile_raw_write\(' -and
     $RdxStorage -match 'rdx_record_format_raw_write\(rdx_uxfile_get_operateFile_info\(\),[\s\r\n]*rs\.block,\s*rs\.block_len\)' -and
     $RdxStorage -match 'rdx_record_format_raw_close\(\)' -and

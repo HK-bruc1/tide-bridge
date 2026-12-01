@@ -33,9 +33,11 @@ void rdx_record_format_io_leave(void);
 struct vfs_partition { u32 total_size; };
 static struct vfs_partition partition={200000};
 static u32 free_kb;
+static unsigned short fat_prealloc_clusters;
 static int space_unknown, unmounted;
 struct vfs_partition *fget_partition(const char *p) { return unmounted ? NULL : &partition; }
 int fget_free_space(const char *p, u32 *space) { if(!space_unknown) *space=free_kb; return 17; }
+void fat_set_pre_create_chain_num(unsigned short clusters) { fat_prealloc_clusters=clusters; }
 void local_irq_disable(void) {}
 void local_irq_enable(void) {}
 static int snapshot_result, snapshot_calls;
@@ -256,8 +258,10 @@ int test_space_reserve(void) {
     free_kb=partition.total_size+1;
     CHECK(rdx_record_format_space(&budget)<0);
     free_kb=200000; lookup(RF_DAT)->size=2000000;
-    CHECK(!rdx_record_format_space(&budget));
-    CHECK(budget==200000u*1024-(2*(2000000+RF_OBJECT_SIZE)+65536));
+    u32 detail_free=0, detail_idx=0, detail_res=0;
+    CHECK(!rdx_record_format_space_detail(&budget,&detail_free,&detail_idx,&detail_res));
+    CHECK(detail_free==200000 && detail_idx==2000000 && detail_res==2*(2000000+RF_OBJECT_SIZE)+65536);
+    CHECK(budget==200000u*1024-detail_res);
     /* Large volumes/indexes cannot wrap into a false unlimited budget. */
     partition.total_size=free_kb=5000000; lookup(RF_DAT)->size=0xfffffff0u;
     CHECK(!rdx_record_format_space(&budget) && !budget);
@@ -265,6 +269,28 @@ int test_space_reserve(void) {
     CHECK(!rdx_record_format_space(&budget) && budget==0xffffffffu);
     fail_close=1; CHECK(rdx_record_format_space(&budget)<0 && !budget);
     CHECK(!handles); return 0;
+}
+int test_near_full_open_raw_budget(void) {
+    reset();
+    fat_prealloc_clusters=510;
+    CHECK(!rdx_record_format_boot());
+    rdx_record_format_service_ready(0);
+    free_kb=1534;
+    u32 budget=0, reserve=0;
+    CHECK(!rdx_record_format_space(&budget) && budget==510*1024);
+    static u8 block[10240];
+    CHECK(!rdx_record_format_begin(&current,1));
+    CHECK(!rdx_record_format_frame(&current,1,block,40));
+    CHECK(!rdx_record_format_raw_write(&current,block,sizeof(block)));
+    u32 used_kb=2+rf_raw_offset/1024;
+    u32 unused_clusters_to_sector_end=245;
+    free_kb-=used_kb+2*MIN(fat_prealloc_clusters,unused_clusters_to_sector_end);
+    CHECK(!rdx_record_format_space_detail(&budget,NULL,NULL,&reserve));
+    CHECK(reserve==1024*1024 && budget==496*1024);
+    CHECK(!rdx_record_format_raw_close() && !handles);
+    free_kb=1534-used_kb;
+    CHECK(!rdx_record_format_space(&budget) && budget==498*1024);
+    return 0;
 }
 int test_explicit_format_recovery(void) {
     reset(); rf_service=-1; rf_error=-1; rf_boot_started=1;
@@ -1378,7 +1404,7 @@ double fabs(double);
     vm_header = (ROOT / 'SDK/interface/utils/device/vm.h').read_text(encoding='utf-8')
     vm_enum = re.search(r'typedef enum _vm_err\s*\{.*?\}\s*VM_ERR;', vm_header, re.S)[0]
     path.write_text(libc + header + json_source + vm_enum + STUBS + crc + factory_crc + source + TESTS + AUTO_DELETE_CASES, encoding='utf-8')
-    tests = ['test_space_reserve', 'test_explicit_format_recovery',
+    tests = ['test_space_reserve', 'test_near_full_open_raw_budget', 'test_explicit_format_recovery',
                         'test_download_admission', 'test_stream_only_storage_query', 'test_power_admission', 'test_factory_file_identity', 'test_verified_raw_reader', 'test_indexed_raw_reader',
                         'test_large_download_open', 'test_download_time_correction', 'test_download_open_diagnostics',
                         'test_format_persistence', 'test_format_recovery', 'test_restore_diagnostics',

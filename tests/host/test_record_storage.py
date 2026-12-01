@@ -49,15 +49,25 @@ typedef int OS_SEM;
 #define RECORD_FORMATE_OPUS_16K_MONO 1
 #define RECORD_FORMATE_OPUS_16K_STERO 2
 #define printf(...) ((void)0)
+#define r_printf(...) ((void)0)
+#define log_error(...) ((void)0)
 #define OS_ENTER_CRITICAL() (++locked)
 #define OS_EXIT_CRITICAL() (--locked)
 static int locked, bad, faults, status, meta_fail, fail_write, fail_close, writes, closes, full_stops, space_error;
-static u32 space_bytes;
+static u32 space_bytes, fat_cluster_bytes, open_raw_extra_bytes;
+static int storage_full_tones;
+static const struct {const char *no_storage;} tone_files={"tone_en/no_sd.*"};
+#define get_tone_files() (&tone_files)
 static int io_users, io_enters, service_busy;
 static u32 meta_calls, saved_len, ticks, stall_frames, seq, expected, frame_len;
 static int inside_push, inject, meta_inject;
 static int push(void);
 static u8 input[80];
+static int play_tone_file(const char *path) {
+    if (locked || inside_push || path!=tone_files.no_storage) bad=1;
+    ++storage_full_tones;
+    return 0;
+}
 void *memcpy(void*, const void*, unsigned int);
 void *memset(void*, int, unsigned int);
 int os_sem_create(OS_SEM *s, int v) {*s=v; return 0;}
@@ -70,10 +80,17 @@ void os_task_del(const char *n) {}
 u32 sys_timer_get_ms(void) {return ticks;}
 void translation_ear_recoder_storage_fault(void) {++faults;}
 void translation_ear_recoder_storage_full(void) {++full_stops;}
-int rdx_record_format_space(u32 *budget) {
+int rdx_record_format_space_detail(u32 *budget, u32 *free_kb_out,
+                                   u32 *index_bytes_out, u32 *reserve_out) {
     if (locked || inside_push) bad=1;
-    *budget=space_bytes;
+    *budget=space_bytes>open_raw_extra_bytes ? space_bytes-open_raw_extra_bytes : 0;
+    if (free_kb_out) *free_kb_out=(*budget + 1048576u) / 1024u;
+    if (index_bytes_out) *index_bytes_out=173u;
+    if (reserve_out) *reserve_out=1048576u;
     return space_error;
+}
+int rdx_record_format_space(u32 *budget) {
+    return rdx_record_format_space_detail(budget, NULL, NULL, NULL);
 }
 int rdx_record_format_status(void) {return status;}
 int rdx_record_format_io_enter(void) { ++io_enters; if(service_busy) return -1; ++io_users; return 0; }
@@ -83,6 +100,7 @@ void *rdx_uxfile_get_operateFile_info(void) {return (void*)1;}
 int rdx_record_format_frame(void *file, u8 format, const u8 *data, u32 len) {
     if (locked || inside_push || len != frame_len) bad=1;
     ++meta_calls;
+    if (meta_calls==1 && fat_cluster_bytes) space_bytes-=fat_cluster_bytes;
     if (meta_inject) {
         meta_inject=0;
         for (u32 i=0;i<stall_frames;++i) {ticks+=20; push();}
@@ -117,7 +135,7 @@ static int push(void) {
     return ret;
 }
 int rdx_record_format_raw_write(void *file, const u8 *data, u32 len) {
-    if (locked || inside_push || file!=(void*)1 || !meta_calls || !len || len>8000) bad=1;
+    if (locked || inside_push || file!=(void*)1 || !meta_calls || !len || len>10240) bad=1;
     ++writes;
     if (inject) {
         inject=0;
@@ -129,19 +147,29 @@ int rdx_record_format_raw_write(void *file, const u8 *data, u32 len) {
         if (data[i]!=((frame*37+pos)&255)) bad=1;
         ++expected;
     }
+    u32 allocated=len;
+    if (fat_cluster_bytes) {
+        u32 cluster_mask=fat_cluster_bytes-1;
+        allocated=((saved_len+len+cluster_mask)&~cluster_mask)-
+                  ((saved_len+cluster_mask)&~cluster_mask);
+        open_raw_extra_bytes=fat_cluster_bytes;
+    }
     saved_len+=len;
-    space_bytes = space_bytes > len ? space_bytes-len : 0;
+    space_bytes = space_bytes > allocated ? space_bytes-allocated : 0;
     return 0;
 }
 int rdx_record_format_raw_close(void) {
     if (locked || inside_push) bad=1;
     ++closes;
+    open_raw_extra_bytes=0;
     return fail_close ? -1 : 0;
 }
 static int reset(u8 format) {
     memset(&rs,0,sizeof(rs));
     locked=bad=faults=status=meta_fail=fail_write=fail_close=writes=closes=0;
     full_stops=space_error=0; space_bytes=100000000;
+    fat_cluster_bytes=open_raw_extra_bytes=0;
+    storage_full_tones=0;
     io_users=service_busy=0;
     meta_calls=saved_len=ticks=stall_frames=seq=expected=inside_push=inject=meta_inject=0;
     frame_len=format==1 ? 40 : 80;
@@ -170,7 +198,7 @@ int test_storage(void) {
     for (u32 t=0;t<2;++t) {
         CHECK(!reset(1));
         stall_frames=stalls[t]; inject=1;
-        for (u32 i=0;i<200;++i) {CHECK(!push()); step();}
+        for (u32 i=0;i<256;++i) {CHECK(!push()); step();}
         CHECK(!rdx_record_storage_end());
         CHECK(saved_len==seq*frame_len && !bad && !faults);
         CHECK(rs.max_write_ms==stall_frames*20);
@@ -189,7 +217,7 @@ int test_storage(void) {
     CHECK(rdx_record_storage_begin(43,7,2)<0);
     /* Overflow while raw_write owns the aggregation block. */
     CHECK(!reset(1)); stall_frames=RS_FRAMES+4; inject=1;
-    for (u32 i=0;i<200;++i) {CHECK(!push()); step();}
+    for (u32 i=0;i<256;++i) {CHECK(!push()); step();}
     CHECK(rdx_record_storage_end()<0 && status<0);
     CHECK(saved_len==seq*frame_len && !bad);
     /* RAW failure must never retry or append later bytes after the gap. */
@@ -230,14 +258,14 @@ int test_storage(void) {
      * drain every accepted byte, including the non-block-aligned tail. */
     for (u8 format=1;format<=2;++format) {
         CHECK(!reset(format)); CHECK(!rdx_record_storage_end());
-        space_bytes=8000+frame_len*3;
+        space_bytes=10240+frame_len*3;
         CHECK(!rdx_record_storage_check_start());
         CHECK(!rdx_record_storage_begin(50,7,format));
         while (!push()) step();
         CHECK(full_stops==1 && !faults && !status);
         CHECK(push()>0 && full_stops==1 && !faults);
         CHECK(!rdx_record_storage_end());
-        CHECK(saved_len==seq*frame_len && saved_len==8000+frame_len*3);
+        CHECK(saved_len==seq*frame_len && saved_len==10240+frame_len*3);
         CHECK(!rs.error && !rs.io_failed && !bad);
         CHECK(rdx_record_storage_check_start()==-2);
         /* Next START is refused at app_core admission with the reserve code. */
@@ -255,10 +283,18 @@ int test_storage(void) {
     CHECK(rdx_record_storage_begin(51,7,1)<0 && !io_users && !rs.active);
     /* Capacity resampling includes queued/in-flight frames, even when a write
      * stalled while the producer filled the FIFO. No I/O occurs on producer. */
-    CHECK(!reset(1)); rs.budget=space_bytes=12000; stall_frames=100; inject=1;
-    for (u32 i=0;i<200;++i) {CHECK(!push()); step();}
+    CHECK(!reset(1)); rs.budget=space_bytes=14000; stall_frames=100; inject=1;
+    for (u32 i=0;i<256;++i) {CHECK(!push()); step();}
     CHECK(rs.full && full_stops==1 && !faults);
-    CHECK(!rdx_record_storage_end() && saved_len==12000 && !bad && !status);
+    CHECK(!rdx_record_storage_end() && saved_len==14000 && !bad && !status);
+    /* Sudden downward space refresh clamp shrinks rs.budget and triggers stop cleanly. */
+    CHECK(!reset(1));
+    for (u32 i=0;i<256;++i) {
+        if (i==255) space_bytes=10240; /* drops available to 0 on first 10240B flush */
+        CHECK(!push()); step();
+    }
+    CHECK(rs.full && full_stops==1 && !faults);
+    CHECK(!rdx_record_storage_end() && saved_len==10240 && !bad && !status);
     /* Reaching the space limit on the final FIFO slot is FULL, not overflow. */
     CHECK(!reset(2)); rs.budget=space_bytes=RS_FRAMES*80;
     for(u32 i=0;i<RS_FRAMES;++i) CHECK(!push());
@@ -280,9 +316,9 @@ int test_admit(void) {
     CHECK(rdx_record_storage_admit()==-1 && !io_enters); rs.active=0;
     rs.error=-24; CHECK(rdx_record_storage_admit()==-1 && !io_enters); rs.error=0;
     status=-1; CHECK(rdx_record_storage_admit()==-1 && !io_enters); status=0;
-    space_bytes=8000-1; CHECK(rdx_record_storage_admit()==-2 && io_enters==1 && !io_users);
+    space_bytes=10240-1; CHECK(rdx_record_storage_admit()==-2 && io_enters==1 && !io_users);
     CHECK(!full_stops && !faults && !rs.error && !status && !rs.active);
-    space_bytes=8000; CHECK(!rdx_record_storage_admit() && !io_users);
+    space_bytes=10240; CHECK(!rdx_record_storage_admit() && !io_users);
     space_error=1; CHECK(rdx_record_storage_admit()==-1 && !io_users); space_error=0;
     service_busy=1; CHECK(rdx_record_storage_admit()==-1 && !io_users); service_busy=0;
     /* Admission never opens a session; a later begin still succeeds. */
@@ -292,11 +328,36 @@ int test_admit(void) {
     CHECK(rdx_record_storage_admit()==-1 && !io_enters && !io_users && !bad);
     return 0;
 }
+int test_full_stop_rejects_next_start_with_tone(void) {
+    for (u8 format=1;format<=2;++format) {
+        CHECK(!reset(format) && !rdx_record_storage_end());
+        const u32 initial_budget=(1534-1024)*1024;
+        space_bytes=initial_budget;
+        fat_cluster_bytes=2048;
+        CHECK(!rdx_record_local_storage_admit("KEY_START") && !storage_full_tones);
+        CHECK(!rdx_record_storage_begin(70,7,format));
+        for (u32 frames=0;frames<=initial_budget/frame_len && !rs.full;++frames) {
+            CHECK(!push());
+            step();
+        }
+        CHECK(rs.full && full_stops==1 && !faults && !storage_full_tones);
+        CHECK(!rdx_record_storage_end());
+        CHECK(saved_len==rs.accepted && saved_len==rs.persisted);
+        CHECK(space_bytes==fat_cluster_bytes && !open_raw_extra_bytes);
+        CHECK(rdx_record_local_storage_admit("KEY_START")==-2 && storage_full_tones==1);
+        CHECK(!rs.active && rs.generation==70 && meta_calls==seq && !io_users && !status && !bad);
+        space_bytes+=RS_BLOCK_BYTES;
+        CHECK(!rdx_record_local_storage_admit("KEY_START") && storage_full_tones==1);
+        CHECK(!rdx_record_storage_begin(71,7,format) && !rdx_record_storage_end());
+    }
+    return 0;
+}
 '''
     with tempfile.TemporaryDirectory(prefix='t2620-storage-') as work:
         path = Path(work) / 'record_storage.c'
-        path.write_text(stubs + source + tests, encoding='utf-8')
-        run_c_checks(path, ['test_storage', 'test_admit'])
+        admit = function(record, 'int rdx_record_local_storage_admit(')
+        path.write_text(stubs + source + admit + tests, encoding='utf-8')
+        run_c_checks(path, ['test_storage', 'test_admit', 'test_full_stop_rejects_next_start_with_tone'])
     print('Recording async storage/lifecycle behavioral checks passed.')
 
 

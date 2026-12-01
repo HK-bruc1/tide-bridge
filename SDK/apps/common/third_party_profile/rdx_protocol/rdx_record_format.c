@@ -72,9 +72,14 @@ u32 rdx_record_format_capacity(void)
     return part ? part->total_size : 0;
 }
 
-int rdx_record_format_space(u32 *audio_bytes)
+int rdx_record_format_space_detail(u32 *audio_bytes, u32 *free_kb_out,
+                                   u32 *index_bytes_out, u32 *reserve_out)
 {
-    *audio_bytes = 0;
+    if (audio_bytes) *audio_bytes = 0;
+    if (free_kb_out) *free_kb_out = 0;
+    if (index_bytes_out) *index_bytes_out = 0;
+    if (reserve_out) *reserve_out = 0;
+    if (!audio_bytes) return -1;
     struct vfs_partition *part = fget_partition(RF_ROOT);
     u32 free_kb = 0xffffffffu;
     if (!part || !part->total_size) return -1;
@@ -87,16 +92,24 @@ int rdx_record_format_space(u32 *audio_bytes)
     u32 index_bytes = flen(dat);
     if (fclose(dat)) return -1;
     /* One new DAT entry, two transactional index copies, and 64 KiB for
-     * directories/MTA/cluster rounding and all accepted audio (<19 KiB).
+     * directories/MTA/cluster rounding and all accepted audio (<21 KiB).
      * Keep at least 1 MiB unavailable to RAW, also on a nearly empty index. */
     unsigned long long reserve = 2ull * (index_bytes + (unsigned long long)RF_OBJECT_SIZE) + 65536;
     if (reserve < 1048576) reserve = 1048576;
+    if (free_kb_out) *free_kb_out = free_kb;
+    if (index_bytes_out) *index_bytes_out = index_bytes;
+    if (reserve_out) *reserve_out = reserve > 0xffffffffu ? 0xffffffffu : (u32)reserve;
     unsigned long long free_bytes = (unsigned long long)free_kb * 1024;
     if (free_bytes > reserve) {
         unsigned long long budget = free_bytes - reserve;
         *audio_bytes = budget > 0xffffffffu ? 0xffffffffu : (u32)budget;
     }
     return 0;
+}
+
+int rdx_record_format_space(u32 *audio_bytes)
+{
+    return rdx_record_format_space_detail(audio_bytes, NULL, NULL, NULL);
 }
 
 int rdx_record_format_erase_enter(void)
@@ -1377,6 +1390,7 @@ int rdx_record_format_boot(void)
 {
     if (rf_boot_started) return rf_error;
     rf_boot_started = 1;
+    fat_set_pre_create_chain_num(1);
     printf("[REC_FORMAT] boot start\n");
     rdx_app_emmc_poweron(0);
     sd_set_power_user(1);

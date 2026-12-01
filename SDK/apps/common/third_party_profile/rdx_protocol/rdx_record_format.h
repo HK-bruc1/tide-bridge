@@ -10,6 +10,8 @@ int rdx_record_format_status(void);
 /* Audio budget after reserving two index copies and metadata/close headroom.
  * JL reports free space in KiB; an unknown query is never unlimited space. */
 int rdx_record_format_space(u32 *audio_bytes);
+int rdx_record_format_space_detail(u32 *audio_bytes, u32 *free_kb_out,
+                                   u32 *index_bytes_out, u32 *reserve_out);
 u32 rdx_record_format_capacity(void);
 int rdx_record_format_erase_enter(void);
 void rdx_record_format_erased(void);

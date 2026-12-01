@@ -9,14 +9,15 @@
 #if (THIRD_PARTY_PROTOCOLS_SEL & RDX_EN)
 /* 128 x 20ms = 2.56s including the in-flight frame, for mono AND stereo.
  * This is an engineering budget, to qualify on hardware, not an unlimited
- * stall guarantee. The existing 8000-byte aggregation buffer is separate.
+ * stall guarantee. The 10240-byte aggregation buffer aligns with 20 sectors
+ * (512B) and 5 clusters (2048B) to avoid partial tail-sector RMW in fs.a.
  * Only this worker calls frame()/raw_write() during a live sink session.
  * File generation/finalization remain serialized by sink begin/end.
  */
 #define RS_TASK "rdx_rec_store"
 #define RS_FRAMES 128
 #define RS_FRAME_BYTES 80
-#define RS_BLOCK_BYTES 8000
+#define RS_BLOCK_BYTES 10240
 static struct {
     u8 frames[RS_FRAMES][RS_FRAME_BYTES];
     u8 block[RS_BLOCK_BYTES];
@@ -42,13 +43,14 @@ void rdx_record_storage_reset(void)
 
 int rdx_record_storage_check_start(void)
 {
-    u32 budget = 0;
+    u32 budget = 0, free_kb = 0, index_bytes = 0, reserve = 0;
     if (rdx_record_format_io_enter()) return -1;
-    int result = rdx_record_format_space(&budget);
+    int result = rdx_record_format_space_detail(&budget, &free_kb, &index_bytes, &reserve);
     rdx_record_format_io_leave();
     if (result) return -1;
     if (budget < RS_BLOCK_BYTES) {
-        printf("[REC_SPACE] start rejected: reserve reached\n");
+        printf("[REC_SPACE] start rejected: reserve reached free_kb=%u index=%u reserve=%u budget=%u\n",
+               free_kb, index_bytes, reserve, budget);
         return -2;
     }
     return 0;
@@ -65,23 +67,33 @@ int rdx_record_storage_admit(void)
 
 static void rs_space_refresh(void)
 {
-    u32 available = 0;
-    if (rdx_record_format_space(&available)) {
+    u32 available = 0, free_kb = 0, index_bytes = 0, reserve = 0;
+    if (rdx_record_format_space_detail(&available, &free_kb, &index_bytes, &reserve)) {
         rs.io_failed = 1;
         rs.error = -26;
         translation_ear_recoder_storage_fault();
         return;
     }
     OS_ENTER_CRITICAL();
+    u32 old_budget = rs.budget;
     u32 pending = rs.accepted - rs.persisted;
     available = available > pending ? available - pending : 0;
     /* Do not replenish from a stale filesystem free-space snapshot. */
     if (available < rs.budget) rs.budget = available;
+    u32 clamp_drop = old_budget > rs.budget ? old_budget - rs.budget : 0;
+    u32 clamped_budget = rs.budget;
+    u32 accepted = rs.accepted, persisted = rs.persisted;
     int stop = !rs.full && rs.budget < rs.frame_len;
     if (stop) rs.full = 1;
     OS_EXIT_CRITICAL();
+    if (clamp_drop >= 16384) {
+        printf("[REC_SPACE] budget clamp old=%u new=%u drop=%u free_kb=%u index=%u reserve=%u accepted=%u persisted=%u\n",
+               old_budget, clamped_budget, clamp_drop, free_kb, index_bytes,
+               reserve, accepted, persisted);
+    }
     if (stop) {
-        printf("[REC_SPACE] reserve reached: draining accepted audio\n");
+        printf("[REC_SPACE] reserve reached: draining accepted audio budget=%u free_kb=%u index=%u accepted=%u persisted=%u\n",
+               clamped_budget, free_kb, index_bytes, accepted, persisted);
         translation_ear_recoder_storage_full();
     }
 }
@@ -129,7 +141,7 @@ static void rs_service(void)
                 rs.error = -25;
                 translation_ear_recoder_storage_fault();
             } else {
-                /* Both supported frame sizes divide 8000 exactly. */
+                /* Both supported frame sizes (40 and 80) divide 10240 exactly. */
                 memcpy(rs.block + rs.block_len, frame, rs.frame_len);
                 rs.block_len += rs.frame_len;
                 if (rs.block_len == RS_BLOCK_BYTES) rs_flush();
@@ -198,9 +210,12 @@ int rdx_record_storage_begin(u32 generation, u8 scene, u8 format)
     u32 len = format == RECORD_FORMATE_OPUS_16K_MONO ? 40 :
               format == RECORD_FORMATE_OPUS_16K_STERO ? 80 : 0;
     if (!len) return -1;
-    u32 budget = 0;
+    u32 budget = 0, free_kb = 0, index_bytes = 0, reserve = 0;
     if (rdx_record_format_io_enter()) return -1;
-    if (rdx_record_format_space(&budget) || budget < RS_BLOCK_BYTES) {
+    if (rdx_record_format_space_detail(&budget, &free_kb, &index_bytes, &reserve) ||
+        budget < RS_BLOCK_BYTES) {
+        printf("[REC_SPACE] begin rejected: gen=%u free_kb=%u index=%u reserve=%u budget=%u\n",
+               generation, free_kb, index_bytes, reserve, budget);
         rdx_record_format_io_leave();
         return -1;
     }
@@ -221,6 +236,8 @@ int rdx_record_storage_begin(u32 generation, u8 scene, u8 format)
     OS_EXIT_CRITICAL();
     /* Erase observes either this admission lease or active, never a gap. */
     rdx_record_format_io_leave();
+    printf("[REC_SPACE] begin gen=%u free_kb=%u index=%u reserve=%u budget=%u frame=%u\n",
+           generation, free_kb, index_bytes, reserve, budget, len);
     return 0;
 }
 
@@ -228,6 +245,7 @@ int rdx_record_storage_push(const u8 *data, u32 len)
 {
     int ret = 0;
     int space_stop = 0;
+    u32 stop_budget = 0, stop_accepted = 0, stop_persisted = 0;
     OS_ENTER_CRITICAL();
     if (!rs.active || rs.closing || rs.error) {
         ret = -1;
@@ -239,6 +257,9 @@ int rdx_record_storage_push(const u8 *data, u32 len)
     } else if (rs.budget < len) {
         rs.full = 1;
         space_stop = 1;
+        stop_budget = rs.budget;
+        stop_accepted = rs.accepted;
+        stop_persisted = rs.persisted;
         ret = 1;
     } else {
         memcpy(rs.frames[rs.write], data, len);
@@ -249,13 +270,20 @@ int rdx_record_storage_push(const u8 *data, u32 len)
         if (rs.budget < rs.frame_len) {
             rs.full = 1;
             space_stop = 1;
+            stop_budget = rs.budget;
+            stop_accepted = rs.accepted;
+            stop_persisted = rs.persisted;
         }
         if (rs.count > rs.high_water) rs.high_water = rs.count;
     }
     OS_EXIT_CRITICAL();
     /* Sink exit is serialized after its last data callback returns. No OS
      * scheduling operation is needed while copying under the IRQ lock. */
-    if (space_stop) translation_ear_recoder_storage_full();
+    if (space_stop) {
+        printf("[REC_SPACE] budget exhausted: budget=%u accepted=%u persisted=%u\n",
+               stop_budget, stop_accepted, stop_persisted);
+        translation_ear_recoder_storage_full();
+    }
     if (ret < 0) translation_ear_recoder_storage_fault();
     if (!ret) os_sem_post(&rs.wake);
     return ret;
