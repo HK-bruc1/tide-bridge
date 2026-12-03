@@ -565,15 +565,21 @@ class ReceiverTests(unittest.TestCase):
 
 
 SOURCE_STUBS = r'''
+#define RDX_FILE_LOCKED 10
+static u32 access_ticket = 1, source_ticket = 1;
+u32 rdx_file_lock_ticket(void) { return access_ticket; }
+int rdx_file_lock_valid(u32 ticket) { return ticket && ticket == access_ticket; }
+u32 rdx_cdc_source_ticket(void) { return source_ticket; }
 static int source_mock_busy, source_mock_cancel;
 static u32 source_mock_offset, source_mock_size = 10000;
 static int source_mock_wait, source_mock_error, source_mock_close = 1;
-int rdx_cdc_source_begin(u32 sn, const char *name) {
+int rdx_cdc_source_start(u32 generation, u32 ticket, u32 sn, const char *name) {
     if (source_mock_busy) return 2;
+    if (!rdx_file_lock_valid(ticket)) return RDX_FILE_LOCKED;
+    source_ticket = ticket;
     source_mock_busy=1; source_mock_cancel=source_mock_offset=0;
     return 0;
 }
-int rdx_cdc_source_list_begin(void) { return rdx_cdc_source_begin(0,""); }
 int rdx_cdc_source_busy(void) { return source_mock_busy; }
 void rdx_cdc_source_cancel(void) { source_mock_cancel=1; }
 void rdx_cdc_source_release(void) { source_mock_busy=0; }
@@ -604,6 +610,7 @@ int snprintf(char *, size_t, const char *, ...);
 #define FACTORY_CDC_FULL -2
 #define FACTORY_CDC_OK 0
 static u32 now, generation=1;
+u32 factory_cdc_generation(void) { return generation; }
 static int credit=1000, occupied, aborted, terminals;
 static u8 wire[40000];
 static unsigned wire_length;
@@ -628,6 +635,7 @@ TESTS = r'''
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
 static char reply[258];
 static void boot(void) {
+    access_ticket=source_ticket=1;
     source_mock_busy=source_mock_cancel=source_mock_offset=source_mock_wait=source_mock_error=0;
     source_mock_close=1;
     source_mock_size=10000;
@@ -636,6 +644,25 @@ static void boot(void) {
 }
 static int command(const char *line) { return rdx_cdc_file_command(generation,line,0,reply,sizeof(reply)); }
 static void drain(void) { for(int attempt=0; attempt<100 && rdx_cdc_file_active(); ++attempt) rdx_cdc_file_service(generation); }
+int test_file_lock_frame_boundary(void) {
+    boot(); access_ticket=0;
+    command("*APP#file#list#"); CHECK(!strcmp(reply,"*DEV#file#error#10#\r\n") && !source_mock_busy);
+    command("*APP#file#get#7#abc.raw#"); CHECK(!strcmp(reply,"*DEV#file#error#10#\r\n") && !source_mock_busy);
+    for(int partial=0;partial<=1;++partial) {
+        boot(); command(partial?"*APP#file#get#7#abc.raw#":"*APP#file#list#");
+        CHECK(!strncmp(reply,"*DEV#file#accepted#",19) && source_mock_busy);
+        credit=partial; rdx_cdc_file_service(generation); CHECK(wire_length==(unsigned)(partial*256));
+        access_ticket=2; credit=1000; drain();
+        unsigned end=partial?4120:0;
+        CHECK(!file_stream.active && source_mock_cancel && !source_mock_busy);
+        CHECK(wire_length==end+28 && !memcmp(wire+end,"CDF1",4) && wire[end+5]==3 && wire[end+20]==10);
+        for(unsigned k=0;k<4;k++) {
+            CHECK(wire[end+24+k]==(u8)(rdx_cdc_file_crc(0,wire+end,24)>>(8*k)));
+            if(partial) CHECK(wire[4116+k]==(u8)(rdx_cdc_file_crc(0,wire,4116)>>(8*k)));
+        }
+    }
+    return 0;
+}
 int test_vectors(void) {
     boot();
     CHECK(rdx_cdc_file_crc(0,(const u8 *)"",0)==0);
@@ -836,7 +863,7 @@ int test_bench_disabled(void) {
 '''
         path.write_text('#define TCFG_T2620_CDC_FILE_BENCH_ENABLE 0\n' +
                         STUBS + SOURCE_STUBS + source + arrays + tests + gate_tests, encoding='utf-8')
-        run_c_checks(path, ('test_bench_disabled', 'test_recording_producer',
+        run_c_checks(path, ('test_bench_disabled', 'test_file_lock_frame_boundary', 'test_recording_producer',
                            'test_recording_large_offsets', 'test_progress_timeout'), native=True)
     print('PASS: actual CDC file producer: vectors, CRC, bounds, partial cancel, stale sessions, timeout')
 

@@ -77,7 +77,8 @@ declare zeroext i1 @rdx_queue_isFull(%struct.Queue*)
 declare zeroext i1 @rdx_queue_enqueue(%struct.Queue*, %struct.DataPacket*)
 declare zeroext i1 @rdx_queue_dequeue(%struct.Queue*, %struct.DataPacket*)
 declare zeroext i16 @rdx_ble_server_get_conn_handle()
-declare void @rdx_protocol_recieve_data_handle(i8*, i16 zeroext)
+declare void @rdx_file_lock_dispatch(i8*, i32)
+declare void @rdx_file_lock_rx_stamp(i8*)
 declare void @clock_refurbish()
 declare void @llvm.memcpy.p0i8.p0i8.i32(i8*, i8*, i32, i32, i1)
 '''
@@ -93,7 +94,8 @@ declare void @llvm.memcpy.p0i8.p0i8.i32(i8*, i8*, i32, i32, i1)
         self.bind('rdx_queue_enqueue', boolean, [ptr, ptr], self.enqueue)
         self.bind('rdx_queue_dequeue', boolean, [ptr, ptr], self.dequeue)
         self.bind('rdx_ble_server_get_conn_handle', ctypes.c_uint16, [], lambda: self.link)
-        self.bind('rdx_protocol_recieve_data_handle', None, [ptr, ctypes.c_uint16], self.dispatch)
+        self.bind('rdx_file_lock_rx_stamp', None, [ptr], lambda tail: ctypes.memmove(tail, b'\0STAMP123', 9))
+        self.bind('rdx_file_lock_dispatch', None, [ptr, integer], self.dispatch)
         self.bind('clock_refurbish', None, [], self.refresh)
         llvm.initialize_native_target()
         llvm.initialize_native_asmprinter()
@@ -190,7 +192,10 @@ declare void @llvm.memcpy.p0i8.p0i8.i32(i8*, i8*, i32, i32, i1)
     def dispatch(self, data, length):
         if not self.busy() or self.clocks != len(self.handled) + 1:
             self.errors.append('business starts without busy/clock admission')
-        self.handled.append(ctypes.string_at(data, length))
+        stamped = ctypes.string_at(data, length)
+        if not stamped.endswith(b'\0STAMP123'):
+            self.errors.append('receive queue lost the original stamp')
+        self.handled.append(stamped[:-9])
         if self.on_dispatch:
             callback, self.on_dispatch = self.on_dispatch, None
             callback()

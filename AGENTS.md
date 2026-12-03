@@ -70,7 +70,7 @@ Host-side software tests (Windows, from the repository root):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\host\run_host_tests.ps1
 ```
 
-This is also the VS Code default test task `test: host software`. It runs 24 independent modules (4 source contracts + 20 behavioral suites), continues after failures, and exits nonzero if any module fails. Use `-Suite contracts` or `-Suite behavior` for a focused run. Behavioral harnesses need Python with `llvmlite`, the JL compiler, and PowerShell 5.1. Coverage and on-device limits: `tests/host/README.md`.
+This is also the VS Code default test task `test: host software`. It runs 25 independent modules (4 source contracts + 21 behavioral suites), continues after failures, and exits nonzero if any module fails. Use `-Suite contracts` or `-Suite behavior` for a focused run. Behavioral harnesses need Python with `llvmlite`, the JL compiler, and PowerShell 5.1. Coverage and on-device limits: `tests/host/README.md`.
 
 Source contracts:
 
@@ -81,6 +81,7 @@ Source contracts:
 
 Notable behavioral harnesses:
 
+- `test_file_lock.py` — file-lock persistence across reboot and non-formatting unbind (even if authorized), stale BLE list work and format-only clearing. Only a confirmed recording-storage format clears the lock; factory reset does not. See `docs/10-16.BLE与CDC录音文件访问锁方案.md`.
 - `test_hogp_hold.py` — HOGP hold/scan/FIFO/session, hot-apply release, recording key sessions, no periodic timer while online idle
 - `test_flashnote.py` — flashnote parser, stream-only state, session ownership, busy responses and release barriers
 - `test_keymap_factory_reset.py` — keymap persistence and factory defaults

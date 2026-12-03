@@ -6,8 +6,8 @@ Run from the repository root (also the VS Code `test: host software` task):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\host\run_host_tests.ps1
 ```
 
-The entry point runs four source-contract scripts and twenty behavioral suites
-as **24 independent processes**. A failed module does not suppress the others;
+The entry point runs four source-contract scripts and twenty-one behavioral suites
+as **25 independent processes**. A failed module does not suppress the others;
 the exit code is 1 if any module fails. Use `-Suite contracts` or `-Suite behavior`
 for focused runs; the default `all` remains the complete check. Each file can also
 run directly. Individual PowerShell scripts accept `-Verbose` for assertion names.
@@ -34,6 +34,7 @@ suite. No serial device or `llvmlite` is needed for this focused run.
 
 | C behavioral harness | Production behavior exercised with mocked boundaries |
 | --- | --- |
+| `test_file_lock.py` | First set, wrong code, denied/stale BLE lists, non-formatting unbind revokes the session without rewriting the lock (including after verification), persistence across reboot, format-only clearing and fail-closed VM errors. `test_cdc_file.py` covers CDF1 `ERROR(10)` after partial DATA; `test_record_format.py` covers stale download auto-delete. Real BLE/USB timing and power cuts require hardware. |
 | `test_adv_policy.py` | Production offline advertising state machine: 120-second idle window, overlapping/pending/short business, paused/busy snapshots, stale timers, wraparound, deferred modes, queue/timer/radio/restore failures and tagged file-worker admission; RF and physical power remain on-device checks |
 | `test_keymap_factory_reset.py` | `0x07`+F13/F14/F17/F18/F19 defaults, saved-map preservation, real frame decoder/CRC and A/B persistence on mocked VM, reset/reboot and write/readback/apply failures; configured maximum playback volume and busy/write failures, including playback-disabled builds; `rtc_reset_checks.py` executes real RTC initialization, live reads, VM recovery and controlled-reset persistence with stale P11 snapshots and mocked hardware |
 | `test_record_tone.py` | Shared cases execute both real `rectone`/`recsave` parsers and VM/default/reset behavior, same-value durability, shared busy gates, queue/IO/send failures, token isolation and default-MTU replies; APP/F18 no-file recording and receiver-loss cleanup belong to the existing session/dispatch harnesses in `test_hogp_hold.py` |

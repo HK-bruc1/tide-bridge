@@ -7,6 +7,9 @@
 
 /* Fixed-archive hooks. Generic finish/cancel is never deletion authority. */
 void rdx_file_download_abort(void);
+int rdx_file_download_lock_gate(u8 *data, u16 length);
+void rdx_file_download_lock_changed(void);
+int rdx_file_download_enqueue(u8 *data, u32 length, bool copy);
 u32 rdx_file_download_generation(void);
 void rdx_file_download_interrupt_notify(void);
 u8 rdx_file_download_take_interrupt(void);

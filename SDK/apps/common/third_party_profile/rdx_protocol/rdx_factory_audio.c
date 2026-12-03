@@ -1,5 +1,6 @@
 #include "rdx_factory_audio.h"
 #include "rdx_cdc_source.h"
+#include "rdx_file_lock.h"
 #if TCFG_T2620_FACTORY_USB_CDC_ENABLE && !TCFG_T2620_FACTORY_USB_CDC_TEST_ENABLE
 #include "system/includes.h"
 #include "usb/device/usb_factory_cdc.h"
@@ -32,7 +33,8 @@ static struct {
     volatile u8 busy, command, done, abort;
     u8 created, state, pending, close_error;
     int result;
-    u32 generation, id, size, crc, offset, length, touched;
+    u32 generation, id, size, crc, offset, length, touched, ticket;
+    u8 lease;
     u8 data[80];
     OS_SEM wake;
     FILE *handle;
@@ -147,6 +149,7 @@ static void file_work(void)
 {
     u8 command = file.command;
     int result = -1;
+    if (file.generation != factory_cdc_generation() || !rdx_file_lock_valid(file.ticket)) file.abort = 1;
     if (command == 1 && !file.abort) {
         file.handle = rdx_record_format_factory_open(audio.sn, audio.name, audio.start,
                                                      &file.size, &file.crc);
@@ -228,6 +231,7 @@ int rdx_factory_audio_shutdown(void)
     if (!file.pending || file.command != 3) file_post(3);
     if (file_shutdown_wait(since) || file.close_error || file.result < 0) goto failed;
     file.busy = file.pending = file.length = 0;
+    if (file.lease) { file.lease = 0; rdx_file_lock_release(); }
     file.state = 0;
     /* Worker remains allocated, allowing ON-mode reuse after idle. */
     return 0;
@@ -260,14 +264,19 @@ int rdx_factory_audio_command(u32 generation, const char *line, char *out, unsig
             audio.id, audio.stop, audio.complete ? (audio.error ? "FAILED" : "DONE") : "RUNNING",
             audio.saved, audio.sn, audio.name[0] ? audio.name : "NONE", audio.produced, audio.error, audio.stop_reason);
     } else if (!strncmp(line, "FILE_OPEN ", 10)) {
-        if (decimal(line + 10, &id, &end) || *end) reply = "ERR ARG\r\n";
+        u32 ticket = rdx_file_lock_ticket();
+        if (!ticket) reply = "ERR LOCKED\r\n";
+        else if (decimal(line + 10, &id, &end) || *end) reply = "ERR ARG\r\n";
         else if ((file.id == id && file.generation == generation) ||
                  audio.generation != generation || audio.id != id || !audio.complete || !audio.saved || !audio.end_sent)
             reply = "ERR STATE\r\n";
         else if (file.busy || rdx_app_get_dut_status() || rdx_storage_lifecycle_business_blocked() || rdx_app_factory_file_is_busy())
             reply = "ERR BUSY\r\n";
         else if (file_create()) reply = "ERR IO\r\n";
+        else if (!rdx_file_lock_acquire(ticket)) reply = "ERR LOCKED\r\n";
         else {
+            file.lease = 1;
+            file.ticket = ticket;
             file.busy = 1;
             file.abort = file.close_error = 0; file.state = 1;
             file.id = id; file.generation = generation;
@@ -278,14 +287,16 @@ int rdx_factory_audio_command(u32 generation, const char *line, char *out, unsig
             reply = "OK STATE=RUNNING\r\n";
         }
     } else if (!strcmp(line, "GET_FILE_STATUS")) {
-        if (!file.id || file.generation != generation) reply = "ERR STATE\r\n";
+        if (!file.id || file.generation != generation || !rdx_file_lock_valid(file.ticket)) reply = "ERR STATE\r\n";
         else snprintf(out, capacity, "OK REC=%u;STATE=%s;SIZE=%u;CRC=%u;OFFSET=%u\r\n", file.id,
              file.state == 1 ? "OPENING" : file.state == 2 ? "READY" : file.state == 3 ? "FAILED" : "CLOSED",
              file.size, file.crc, file.offset);
     } else if (!strncmp(line, "FILE_READ ", 10)) {
-        if (decimal(line + 10, &id, &end) || *end++ != ' ' || decimal(end, &offset, &end) || *end)
+        if (!rdx_file_lock_ticket()) reply = "ERR LOCKED\r\n";
+        else if (decimal(line + 10, &id, &end) || *end++ != ' ' || decimal(end, &offset, &end) || *end)
             reply = "ERR ARG\r\n";
-        else if (file.generation != generation || file.id != id || file.state != 2 || !file.busy || file.abort)
+        else if (file.generation != generation || file.id != id || file.state != 2 || !file.busy || file.abort ||
+                 !rdx_file_lock_valid(file.ticket))
             reply = "ERR STATE\r\n";
         else if (file.pending || file.length) reply = "ERR BUSY\r\n";
         else if (offset != file.offset || offset >= file.size) reply = "ERR ARG\r\n";
@@ -331,7 +342,8 @@ void rdx_factory_audio_send(u32 generation)
                  audio.sent * 40, audio.error == 2 ? 0 : audio.error, audio.crc);
         if (send_frame(generation, line) == FACTORY_CDC_OK) audio.end_sent = 1;
     }
-    if (file.generation == generation && file.length && !file.pending && !file.abort) {
+    if (file.generation == generation && file.length && !file.pending && !file.abort &&
+        rdx_file_lock_valid(file.ticket)) {
         int n = snprintf(line, sizeof(line), "@F,%u,%u,%u,", file.id, file.offset, file.length);
         hex(line + n, file.data, file.length);
         if (send_frame(generation, line) == FACTORY_CDC_OK) {
@@ -357,10 +369,12 @@ void rdx_factory_audio_service(u32 generation)
     if (file.busy) {
         if (file.close_error && file.state == 3 && !file.pending) return; /* Reboot-only quarantine. */
         if (file.generation != generation || (u32)(now - file.touched) >= 10000) file.abort = 1;
+        if (!rdx_file_lock_valid(file.ticket)) file.abort = 1;
         if (file.pending && file.done) {
             file.pending = 0;
             if (file.command == 3) {
                 file.busy = file.close_error ? 1 : 0; file.length = 0;
+                if (!file.busy && file.lease) { file.lease = 0; rdx_file_lock_release(); }
                 file.state = file.result < 0 || file.state == 3 ? 3 : 0;
             }
             else if (file.result < 0) { file.state = 3; file.abort = 1; }

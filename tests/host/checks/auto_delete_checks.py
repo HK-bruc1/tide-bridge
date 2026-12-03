@@ -18,6 +18,18 @@ STUBS = r'''
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
+typedef struct { unsigned char rdx_ccc_configured; } rdx_ble_link_state_t;
+static u32 access_ticket=1;
+u32 rdx_file_lock_rx_ticket(void) { return access_ticket; }
+int rdx_file_lock_valid(u32 ticket) { return ticket && ticket==access_ticket; }
+int rdx_file_lock_acquire(u32 ticket) { return rdx_file_lock_valid(ticket); }
+void rdx_file_lock_release(void) {}
+void rdx_file_lock_denied(void) {}
+int rdx_protocol_bulk_frame_busy(void);
+int rdx_protocol_download_revoke_try(u32 generation);
+int rdx_is_file_transfer_active(void) { return 0; }
+int os_taskq_post_msg(const char *task,int argc,...) { return 0; }
+unsigned short sys_timeout_add(void *context, void (*callback)(void *), u32 delay) { return 1; }
 typedef unsigned long long size_t;
 typedef _Bool bool;
 #define NULL ((void*)0)
@@ -78,7 +90,8 @@ int rdx_ble_session_rdx_token_capture(rdx_ble_async_token_t *t,u8 active) {
     memset(t,0,sizeof(*t)); t->transport_epoch=owner; return owner!=0;
 }
 void *rdx_ble_session_rdx_token_resolve(const rdx_ble_async_token_t *t,u8 active) {
-    return owner && t->transport_epoch==(u32)owner ? (void*)1:NULL;
+    static rdx_ble_link_state_t link={1};
+    return owner && t->transport_epoch==(u32)owner ? &link:NULL;
 }
 int rdx_record_format_service_status(void) { return rf_service; }
 void rdx_record_format_service_ready(int result) { rf_service=result<0?-1:result>0?1:0; }
@@ -188,6 +201,7 @@ void *rdx_ble_server_get_info(void) { static u8 s[128]; s[6]=1; return s; }
 '''
 
 BOUNDARIES = r'''
+void rdx_protocol_recordFileData_indicateByRequestNum(ReqFileInfo *info) {}
 static uxfile_data_t file;
 uxfile_data_t *rdx_uxfile_get_file_data_by_sn(u32 sn,u8 type,int offset) {
     if(sn!=loaded_sn || !raw_exists) { memset(&file,0,sizeof(file)); return &file; }
@@ -207,7 +221,7 @@ void rdx_uxfile_recordFileData_sendBuf_free(void) {
     test_free(file.data); file.data=NULL; file.left_len=0;
     rdx_uxfile_close_read_file_handle();
 }
-int rdx_protocol_send_bulk_data(void *p,u32 len,bool owned) {
+int rdx_protocol_send_bulk_data_scoped(u8 *p,u32 len,bool owned,u32 ticket) {
     if(enqueue_fail) return 0;
     ++sends; test_free(p); return 1;
 }
@@ -257,6 +271,7 @@ static void complete(void) {
     if(p) download_delete_complete(p);
 }
 static void reset(void) {
+    access_ticket=1;
     rdx_protocol_download_cleanup(); worker(); complete();
     if(allocations || irq || power || rf_io_users) ++invalid;
     memset(&file,0,sizeof(file));
@@ -288,6 +303,21 @@ int test_auto_success_and_duplicates(void) {
     CHECK(cache_invalidations==1 && list_invalidations==1);
     CHECK(!rf_service && !power && !rf_io_users && !allocations && !invalid);
     CHECK(!cmd(13,0,1,0,2) && delete_calls==1);
+    return 0;
+}
+int test_auto_file_lock_scope(void) {
+    reset(); access_ticket=0;
+    CHECK(cmd(13,1,1,0,0)==3 && !read_open && !sends);
+    CHECK(cmd(13,2,1,0,0)==3 && !sends);
+    access_ticket=7; CHECK(!cmd(13,1,1,0,0) && sends==1);
+    u32 generation=rdx_file_download_generation(); access_ticket=9;
+    CHECK(cmd(13,2,1,0,0)==3 && sends==1);
+    CHECK(rdx_protocol_download_revoke_try(generation+1)==0 && download.active);
+    CHECK(!rdx_protocol_download_revoke_try(generation) && !download.active && !read_open);
+    CHECK(!cmd(13,0,1,0,0) && !pending && raw_exists);
+    CHECK(!cmd(13,1,1,0,0)); CHECK(!cmd(13,0,1,0,0) && pending);
+    access_ticket=0; worker(); complete();
+    CHECK(!delete_calls && raw_exists && !irq && !allocations);
     return 0;
 }
 int test_auto_full_sn_and_stale_finish(void) {
@@ -736,7 +766,7 @@ def run_auto_delete_checks():
                      'rdx_protocol_file_sync_busy_timer_rerun', 'rdx_protocol_file_sync_busy_timer_cb',
                      'rdx_protocol_file_cmd_handle', 'rdx_protocol_get_uploadfileInfo',
                      'rdx_protocol_uploadFileInfo_clean',
-                     'rdx_protocol_download_preempt', 'rdx_protocol_bulk_frame_busy',
+                     'rdx_protocol_download_preempt', 'rdx_protocol_download_revoke_try', 'rdx_protocol_bulk_frame_busy',
                      'rdx_protocol_download_purge_frames',
                      'rdx_protocol_free_send_queue_packet'],
         'uxfile': ['rdx_uxfile_recordFileData_send_finish', 'rdx_uxfile_delete_checked_guarded'],

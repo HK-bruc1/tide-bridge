@@ -18,6 +18,11 @@ int strncmp(const char *,const char *,size_t);
 int snprintf(char *,size_t,const char *,...);
 typedef unsigned char u8;
 typedef unsigned int u32;
+static u32 access_ticket=1;
+u32 rdx_file_lock_ticket(void) { return access_ticket; }
+int rdx_file_lock_valid(u32 ticket) { return ticket && ticket==access_ticket; }
+int rdx_file_lock_acquire(u32 ticket) { return rdx_file_lock_valid(ticket); }
+void rdx_file_lock_release(void) {}
 typedef int OS_SEM;
 int rdx_cdc_source_shutdown(void) { return 0; }
 #define TCFG_T2620_FACTORY_USB_CDC_ENABLE 1
@@ -154,6 +159,19 @@ int test_file_faults(void) {
     rdx_factory_audio_service(1); CHECK(!file.pending); /* No retry/false release. */
     return 0;
 }
+int test_file_access_revoked(void) {
+    char reply[258]; boot(); saved(); access_ticket=0;
+    command("GET_RECORD_RESULT",reply); CHECK(strstr(reply,"SAVED=1"));
+    command("FILE_OPEN 7",reply); CHECK(strstr(reply,"ERR LOCKED") && !file.busy);
+    access_ticket=1; command("FILE_OPEN 7",reply); file_work(); rdx_factory_audio_service(1);
+    command("FILE_READ 7 0",reply); file_work(); rdx_factory_audio_service(1); CHECK(file.length);
+    access_ticket=0; command("FILE_READ 7 0",reply); CHECK(strstr(reply,"ERR LOCKED"));
+    rdx_factory_audio_send(1); CHECK(!file.offset);
+    access_ticket=2; command("GET_FILE_STATUS",reply); CHECK(strstr(reply,"ERR STATE"));
+    rdx_factory_audio_service(1); file_work(); rdx_factory_audio_service(1);
+    CHECK(!file.busy && !handles); access_ticket=1;
+    return 0;
+}
 static int close_stalls;
 static void scheduled_worker(void) {
     if (file.pending && !file.done && !(close_stalls && file.command==3)) file_work();
@@ -214,7 +232,7 @@ def check_audio():
     path = ROOT / 'cache/factory-audio-tests/audio.c'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(STUBS + source + TESTS, encoding='utf-8')
-    run_c_checks(path, ['test_audio_delivery', 'test_audio_faults', 'test_file_lifetime', 'test_file_faults', 'test_shutdown_lifetime', 'test_shutdown_faults'], native=True)
+    run_c_checks(path, ['test_audio_delivery', 'test_audio_faults', 'test_file_lifetime', 'test_file_faults', 'test_shutdown_lifetime', 'test_shutdown_faults', 'test_file_access_revoked'], native=True)
     cdc = load_cdc_tool()
     AudioLink, Station = cdc.AudioLink, cdc.Station
     class RejectedLink:

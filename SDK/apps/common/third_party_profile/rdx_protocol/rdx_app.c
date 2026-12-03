@@ -84,6 +84,7 @@
 #include "rdx_rtc.h"
 #include "rdx_uxfile.h"
 #include "rdx_file_download.h"
+#include "rdx_file_lock.h"
 #include "rdx_vm.h"
 #include "rdx_record_tone.h"
 #include "rdx_record_save.h"
@@ -2505,6 +2506,10 @@ void rdx_app_custom_command_parse(char* cmd, char* value)
         r_printf("[RDX_BLE_SESSION] stale custom command dropped: %s\r", cmd);
         return;
     }
+    if (strcmp(cmd, "filelock") == 0) {
+        rdx_file_lock_custom(value);
+        return;
+    }
     if (strcmp(cmd, RDX_RECORD_TONE_CUSTOM_CMD) == 0) {
         rdx_record_tone_handle_custom(value);
         return;
@@ -4549,6 +4554,7 @@ static void rdx_app_protocol_handle(ProtocolEvents event, void* data, u32 len)
  **************************************************************************/
 void rdx_app_tasks_init(void)
 {
+    rdx_file_lock_init();
     /*----------------------------------------------------------------*/
     /* Local Variables                                                */
     /*----------------------------------------------------------------*/

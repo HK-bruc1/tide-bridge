@@ -304,7 +304,7 @@
 #define TCFG_T2620_KEY_TRACE_ENABLE               1
 #endif
 
-/* 联调时打印 RDX App 下行 ATT 命令；量产版本可在本覆盖层关闭。 */
+/* 联调时打印 RDX App 下行 ATT 命令及文件锁上行应答；量产版本可在本覆盖层关闭。 */
 #ifndef TCFG_RDX_APP_RX_TRACE_ENABLE
 #define TCFG_RDX_APP_RX_TRACE_ENABLE              1
 #endif

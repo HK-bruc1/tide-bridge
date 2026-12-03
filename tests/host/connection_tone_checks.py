@@ -16,6 +16,7 @@ STUBS = r'''
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
+void rdx_file_lock_revoke(void) {}
 void *memset(void *, int, unsigned long long);
 void *memcpy(void *, const void *, unsigned long long);
 int strcmp(const char *, const char *);

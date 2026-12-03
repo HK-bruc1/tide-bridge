@@ -481,6 +481,7 @@ c_SRC_FILES := \
 	apps/common/third_party_profile/rdx_protocol/rdx_flashnote.c \
 	apps/common/third_party_profile/rdx_protocol/rdx_record_format.c \
 	apps/common/third_party_profile/rdx_protocol/rdx_file_download.c \
+	apps/common/third_party_profile/rdx_protocol/rdx_file_lock.c \
 	apps/common/third_party_profile/rdx_protocol/rdx_record_storage.c \
 	apps/common/third_party_profile/rdx_protocol/rdx_ble_server.c \
 	apps/common/third_party_profile/rdx_protocol/rdx_ble_session.c \

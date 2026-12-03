@@ -90,7 +90,8 @@ define void @rdx_protocol_file_list_ack_indicate(i8 zeroext %result) {
  store i32 %value, i32* @rejected
  ret void
 }
-define void @rdx_protocol_record_file_info_indicate_admitted() {
+define i32 @rdx_file_lock_rx_ticket() { ret i32 1 }
+define void @rdx_protocol_record_file_info_indicate_admitted(i32 %ticket) {
  call void @observe()
  ret void
 }
@@ -106,6 +107,7 @@ define void @{name}_admitted(i8* %data, i16 zeroext %length) {{
 }}
 '''
     source += extract('rdx_protocol_record_file_info_indicate')
+    source += extract('rdx_file_lock_list_info')
     source += extract('rdx_protocol_list_queue_rejected')
     llvm.initialize_native_target()
     llvm.initialize_native_asmprinter()
@@ -126,8 +128,13 @@ define void @{name}_admitted(i8* %data, i16 zeroext %length) {{
     assert reject(None, 0, 0, None) == -1 and integer('rejected').value == 1
     integer('rejected').value = 0
     # 直接读取实际库，确认 GETLIST 没有遗漏的未跟踪生产者或队列失败旁路。
-    assert re.search(r'@rdx_adv_uxfile_post\([^\n]*i32 1, i32 233\)', actual)
+    assert re.search(r'@rdx_file_lock_post_list\([^\n]*i32 1, i32 233\)', actual)
     assert not re.search(r'@os_taskq_post_msg\([^\n]*i32 1, i32 233\)', actual)
+    listreq = extract('_rdx_protocol_handle_recordDatInfo_req')
+    finish_label = re.search(r'i32 0, label %(\d+)', listreq)[1]
+    finish = re.search(r'; <label>:' + finish_label + r':.*?\n(.*?)  br label', listreq, re.S)[1]
+    assert finish.index('@rdx_protocol_datFileData_sendpending_timer_stop()') < finish.index(
+        '@rdx_uxfile_datFileInfo_sendBuf_free()'), 'pack 0 must retire the BLE list before CDC admission'
     busy = ctypes.CFUNCTYPE(ctypes.c_bool)(
         engine.get_function_address('_rdx_is_storage_busy'))
     record_parse_busy = ctypes.CFUNCTYPE(ctypes.c_bool)(

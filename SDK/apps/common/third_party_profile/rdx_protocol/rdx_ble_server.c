@@ -59,6 +59,7 @@
 #include "rdx_hogp_key_action.h"
 #include "rdx_protocol.h"
 #include "rdx_file_download.h"
+#include "rdx_file_lock.h"
 #include "poweroff.h"
 #include "rdx_record.h"
 #include "rdx_flashnote.h"
@@ -3139,6 +3140,7 @@ static void rdx_ble_server_rdx_detach_common(rdx_ble_link_state_t *link,
     if (!rdx_ble_session_rdx_runtime_begin_quiesce(link)) {
         return;
     }
+    rdx_file_lock_revoke();
     if (cause != RDX_DETACH_PHYSICAL) {
         u8 capability = link->capability;
         if (!rdx_ble_session_release_rdx(link, link->slot_generation)) {
@@ -3298,6 +3300,7 @@ static int rdx_ble_server_phase2_rdx_write(
                 rdx_ble_session_link_is_rdx(link)) {
                 rdx_ble_server_syn_data_timers_cancel();
                 link->rdx_ccc_configured = 0;
+                rdx_file_lock_revoke();
                 link->rdx_stream_tx_ready = 0;
                 g_rdx_ble_server_info.ccc_configured = FALSE;
                 g_rdx_ble_server_info.stream_tx_ready = FALSE;
@@ -4303,6 +4306,20 @@ static void rdx_ble_server_tx_probe_log(u8 kind, u32 len, int ret,
              stage ? stage : "unknown", (unsigned)len, ret);
 }
 
+#if TCFG_RDX_APP_RX_TRACE_ENABLE
+static void rdx_ble_server_trace_file_lock_att(const rdx_file_lock_tx_t *scope, u16 con_handle,
+                                                const u8 *data, u32 len, int ret)
+{
+    if (!scope || scope->kind != RDX_LOCK_REPLY) return;
+    char ascii[RDX_FILE_LOCK_REPLY_CAPACITY];
+    u32 count = MIN(len, sizeof(ascii) - 1);
+    memcpy(ascii, data, count);
+    ascii[count] = '\0';
+    printf("[RDX_FILELOCK_TX] stage=att session=%u epoch=%u con=0x%04x len=%u ret=%d ASCII: %s\n",
+           scope->session, scope->epoch, con_handle, len, ret, ascii);
+}
+#endif
+
 u8 rdx_ble_server_get_send_fail_cnt(void)
 {
     return g_ble_send_fail_cnt;
@@ -4327,7 +4344,8 @@ void rdx_ble_server_reset_send_fail_cnt(void)
 static int rdx_ble_server_send_internal(
     u8 *data,
     u32 len,
-    const rdx_ble_async_token_t *expected_token)
+    const rdx_ble_async_token_t *expected_token,
+    const rdx_file_lock_tx_t *scope)
 {
     /*----------------------------------------------------------------*/
     /* Local Variables												  */
@@ -4341,6 +4359,7 @@ static int rdx_ble_server_send_internal(
     /* Code Body													  */
     /*----------------------------------------------------------------*/
 
+    if (scope && !rdx_file_lock_tx_valid(scope)) return RDX_FILE_LOCK_TX_DROP;
     if (!rdx_ble_server_rdx_transport_snapshot_capture(&snapshot)) {
         rdx_ble_server_tx_probe_log(probe_kind, len, -1, "runtime");
         y_printf("[RDX_SESSION] send skipped: runtime not active\n");
@@ -4388,6 +4407,7 @@ static int rdx_ble_server_send_internal(
         rdx_ble_server_rdx_send_retry_arm(&snapshot);
         return -1;
     }
+    if (scope && !rdx_file_lock_tx_valid(scope)) return RDX_FILE_LOCK_TX_DROP;
     rdx_ble_server_rdx_send_pending_arm(&snapshot);
     ret = app_ble_att_send_data(send_hdl,
                                ATT_CHARACTERISTIC_06068D2C_6B97_11EF_B864_0242AC120002_01_VALUE_HANDLE,
@@ -4402,6 +4422,9 @@ static int rdx_ble_server_send_internal(
     }
     rdx_ble_server_tx_probe_log(probe_kind, len, ret,
                                 ret ? "att-fail" : "att-ok");
+#if TCFG_RDX_APP_RX_TRACE_ENABLE
+    rdx_ble_server_trace_file_lock_att(scope, snapshot.con_handle, data, len, ret);
+#endif
 
     return ret;
 }
@@ -4421,7 +4444,12 @@ void rdx_ble_server_rdx_send_kick(void)
 
 int rdx_ble_server_send(u8 *data, u32 len)
 {
-    return rdx_ble_server_send_internal(data, len, NULL);
+    return rdx_ble_server_send_internal(data, len, NULL, NULL);
+}
+
+int rdx_ble_server_send_scoped(u8 *data, u32 len, const rdx_file_lock_tx_t *scope)
+{
+    return rdx_ble_server_send_internal(data, len, NULL, scope);
 }
 
 int rdx_ble_server_send_for_token(u8 *data, u32 len,
@@ -4430,7 +4458,7 @@ int rdx_ble_server_send_for_token(u8 *data, u32 len,
     if (!token) {
         return -1;
     }
-    return rdx_ble_server_send_internal(data, len, token);
+    return rdx_ble_server_send_internal(data, len, token, NULL);
 }
 
 /* Session mtu_size is the ATT payload (MTU - 3). Fragments share one
@@ -4869,6 +4897,7 @@ void rdx_ble_server_init(void)
  **************************************************************************/
 void rdx_ble_server_exit(void)
 {
+    rdx_file_lock_revoke();
     /*----------------------------------------------------------------*/
     /* Local Variables												  */
     /*----------------------------------------------------------------*/

@@ -13,6 +13,8 @@ STUBS = r'''
 
 typedef unsigned char u8;
 typedef unsigned int u32;
+int rdx_file_lock_change_begin(void) { return 0; }
+void rdx_file_lock_change_end(void) {}
 #define TCFG_T2620_FACTORY_USB_CDC_ENABLE 1
 #define TCFG_T2620_FACTORY_USB_CDC_TEST_ENABLE 0
 #define MIN(a,b) ((a)<(b)?(a):(b))

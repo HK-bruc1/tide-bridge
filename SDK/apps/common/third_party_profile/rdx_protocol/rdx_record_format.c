@@ -3,6 +3,7 @@
 #include "fs/fs.h"
 #include "cJSON.h"
 #include "rdx_record_format.h"
+#include "rdx_file_lock.h"
 #include "rdx_record.h"
 #include "rdx_factory_audio.h"
 #include "rdx_protocol.h"
@@ -120,6 +121,7 @@ int rdx_record_format_erase_enter(void)
                rf_raw_fp != NULL ||
                rdx_record_storage_active() ||
                rdx_factory_audio_file_busy();
+    if (!busy) busy = rdx_file_lock_change_begin();
     if (!busy) {
         rf_erasing = 1;
         rf_service = 1;
@@ -156,6 +158,7 @@ void rdx_record_format_erased(void)
 
 void rdx_record_format_erase_leave(int result)
 {
+    rdx_file_lock_change_end();
     if (!result) {
         rdx_record_storage_reset();
         rdx_record_storage_recovered();

@@ -232,6 +232,7 @@ void rdx_ble_server_syn_data_timers_cancel(void) {}
 void rdx_ble_server_phase0a_connect_adv_restart_cancel(void) { g_rdx_ble_phase0a_connect_adv_timer=0; }
 void rdx_ble_server_rdx_send_pending_reset(void) {}
 void rdx_session_control_reset(void) {}
+void rdx_file_lock_revoke(void) {}
 void rdx_ble_session_transport_deinit(void) {}
 int rdx_app_rdx_rebind_is_idle(void) { return !workers_busy; }
 void rdx_hogp_key_action_deinit(void) {}

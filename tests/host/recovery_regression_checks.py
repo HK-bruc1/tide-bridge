@@ -317,6 +317,7 @@ define i32 @rdx_uxfile_sd_format_ready(void (i8)* %callback) {
 @resurrected = global i32 0
 @reply = global i8 99
 @replies = global i32 0
+@clear_ok = global i32 1
 define i32 @rdx_app_get_dut_status(...) { ret i32 0 }
 define void @log_print(i32 %l, i8* %t, i8* %f, ...) { ret void }
 define void @wdt_disable(...) { ret void }
@@ -349,22 +350,28 @@ define i32 @rdx_uxfile_dat_init() {
  ret i32 %r
 }
 define i32 @rdx_ble_server_get_conn_handle(...) { ret i32 80 }
+define i32 @rdx_file_lock_format_result(i32 %success) {
+ %ok=load i32, i32* @clear_ok
+ %committed=and i32 %success, %ok
+ ret i32 %committed
+}
 define i32 @rdx_app_get_poweroff_flag(...) { ret i32 0 }
 define i32 @rdx_ble_server_adv_data_changed(...) { ret i32 0 }
 define void @os_time_dly(i32 %t) { ret void }
 ''' + formatter)
     do_format = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(
         format_impl.get_function_address('rdx_uxfile_sd_format_ready'))
-    for erase, init, marker in ((0, 0, 1), (-1, 0, 1), (0, -1, 1), (0, 0, -1), (0, 0, 1)):
+    for erase, init, marker, clear in ((0, 0, 1, 1), (-1, 0, 1, 1), (0, -1, 1, 1),
+                                       (0, 0, -1, 1), (0, 0, 1, 0), (0, 0, 1, 1)):
         for name, value in [('erase_result', erase), ('init_result', init),
-                            ('marker_result', marker), ('loaded', 0), ('erased', 0),
+                            ('marker_result', marker), ('clear_ok', clear), ('loaded', 0), ('erased', 0),
                             ('replies', 0), ('resurrected', 0),
                             ('rdx_storage_io_error', -1), ('rdx_storage_refresh', -1)]:
             integer(format_impl, name).value = value
         ctypes.c_uint8.from_address(format_impl.get_global_value_address('g_dat_cache.4')).value = 1
-        assert do_format(None) == (-1 if erase or init or marker != 1 else 0)
+        assert do_format(None) == (-1 if erase or init or marker != 1 or not clear else 0)
         assert integer(format_impl, 'replies').value == 1
-        assert ctypes.c_uint8.from_address(format_impl.get_global_value_address('reply')).value == bool(erase or init or marker != 1)
+        assert ctypes.c_uint8.from_address(format_impl.get_global_value_address('reply')).value == bool(erase or init or marker != 1 or not clear)
         assert not integer(format_impl, 'resurrected').value
         assert integer(format_impl, 'loaded').value == (0 if erase else 1)
         assert integer(format_impl, 'rdx_storage_io_error').value == (-1 if erase else 0)

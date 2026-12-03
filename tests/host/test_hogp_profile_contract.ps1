@@ -146,26 +146,35 @@ Assert-Contract 'HID_SECURITY_POLICY' `
 $WriteBody = Get-SourceSlice $Keyboard `
     'int rdx_hogp_att_write(' `
     '/******************************************************************************'
+$ControlPointWrite = Get-SourceSlice $WriteBody 'case HID_CONTROL_POINT_VALUE_HANDLE:' 'case HID_INPUT_REPORT_CLIENT_CONFIGURATION_HANDLE:'
+$CccWrite = Get-SourceSlice $WriteBody 'case HID_INPUT_REPORT_CLIENT_CONFIGURATION_HANDLE:' 'case HID_OUTPUT_REPORT_VALUE_HANDLE:'
 $ReadyBody = Get-SourceSlice $Keyboard `
     'u8 rdx_hogp_keyboard_is_ready(' `
-    'int rdx_hogp_keyboard_report_send('
+    "`n}"
 $ReadyDropBody = Get-SourceSlice $Keyboard `
     'static void rdx_hogp_ready_drop_cleanup(' `
-    'static void rdx_hogp_peer_identity_reset('
+    "`n}"
 Assert-Contract 'HID_CCC_AND_READY_BOUNDARY' `
-    ($WriteBody -match 'offset\s*!=\s*0' -and
-     $WriteBody -match 'buffer_size\s*!=\s*2' -and
-     $WriteBody -match 'cfg\s*!=\s*0x0000\s*&&\s*cfg\s*!=\s*0x0001' -and
+    ($CccWrite -match 'offset\s*!=\s*0' -and
+     $CccWrite -match 'buffer_size\s*!=\s*2' -and
+     $CccWrite -match 'cfg\s*!=\s*0x0000\s*&&\s*cfg\s*!=\s*0x0001' -and
      $WriteBody -match '!s_hogp_encrypted' -and
      $ReadyBody -match 's_hogp_connected' -and
+     $ReadyBody -match 's_hogp_app_ble_hdl' -and
      $ReadyBody -match 's_hid_notify_enabled' -and
      $ReadyBody -match 's_hogp_encrypted' -and
-     $ReadyBody -match 's_hogp_suspended' -and
+     $ReadyBody -notmatch 's_hogp_suspended' -and
      $ReadyDropBody -match 'rdx_hogp_input_invalidate\s*\(\s*\)' -and
      $ReadyDropBody -match '\+\+s_hid_epoch' -and
      $ReadyDropBody -match 'rdx_hogp_keyboard_release_all\s*\(\s*\)' -and
      $ReadyDropBody -match 'rdx_hogp_current_report_clear\s*\(\s*\)') `
-    'HID is ready only for encrypted CCC 0x0001 while not suspended, and every ready drop clears key state'
+    'HID requires a connected, encrypted link with Input CCC 0x0001; losing readiness clears key state'
+Assert-Contract 'HID_CONTROL_POINT_IGNORED' `
+    ($ControlPointWrite -match 'offset\s*!=\s*0' -and
+     $ControlPointWrite -match 'buffer_size\s*!=\s*1' -and
+     $ControlPointWrite -match 'return\s+0\s*;\s*$' -and
+     $ControlPointWrite -notmatch 's_hogp_suspended|s_hid_notify_enabled|rdx_hogp_ready_drop_cleanup') `
+    'valid one-byte Suspend and Exit Suspend writes must be acknowledged without changing keyboard readiness'
 
 $storeOk = $Makefile.Contains('rdx_hogp_subscription_store.c') -and
            $Syscfg -match '#define\s+VM_RDX_HOGP_SUBSCRIPTION_A\s+165' -and

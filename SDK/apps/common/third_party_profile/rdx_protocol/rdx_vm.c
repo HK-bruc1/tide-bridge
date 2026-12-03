@@ -44,6 +44,7 @@
 #include "rdx_hogp_keymap_config.h"
 #include "rdx_record_tone.h"
 #include "rdx_record_save.h"
+#include "rdx_file_lock.h"
 #include "rdx_volume.h"
 #include "rdx_led_ctrl.h"
 
@@ -502,6 +503,7 @@ void rdx_vm_choose_to_unbound_handle(int usr_para, int format_en)
             return;
         }
 
+        rdx_file_lock_revoke();
         rdx_protocol_choose_to_unbound_ack_indicate(0, rdx_bound_info.bound_state);
         unbounding = false;
 

@@ -1,6 +1,7 @@
 #include "app_config.h"
 #include "system/includes.h"
 #include "rdx_file_download.h"
+#include "rdx_file_lock.h"
 #include "rdx_ble_session.h"
 #include "rdx_ble_server.h"
 #include "rdx_protocol.h"
@@ -14,6 +15,7 @@
 extern int rdx_protocol_handle_recordFileData_req_legacy(u8 *data, u16 length);
 extern ReqFileInfo *rdx_protocol_get_uploadfileInfo(void);
 extern void rdx_protocol_download_cleanup(void);
+extern int rdx_protocol_bulk_frame_busy(void);
 extern void rdx_protocol_download_preempt(u32 generation);
 extern int rdx_uxfile_auto_delete_submit(void *context);
 extern int rdx_uxfile_delete_checked_guarded(u32 sn, const char *name,
@@ -21,19 +23,21 @@ extern int rdx_uxfile_delete_checked_guarded(u32 sn, const char *name,
 
 typedef struct {
     rdx_ble_async_token_t token;
-    u32 generation, sn, offset, next, size;
+    u32 generation, sn, offset, next, size, ticket;
     char name[RECORD_FILE_NAME_SIZE];
     u8 active, auto_delete, identified, failed;
 } download_state_t;
 
 typedef struct {
     rdx_ble_async_token_t token;
-    u32 sn;
+    u32 sn, ticket;
     char name[RECORD_FILE_NAME_SIZE];
     int result;
 } download_delete_t;
 
 static download_state_t download;
+static u32 loop_ticket, loop_serial, loop_worker_ticket;
+static rdx_ble_async_token_t loop_owner;
 
 /* The archive's shared request parser rejects new chunks once a recording run
  * or OTA owns the device. That rejection is a device-side interrupt, not a
@@ -45,6 +49,7 @@ static u8 download_interrupted;
 void rdx_file_download_abort(void)
 {
     local_irq_disable();
+    if (download.active) rdx_file_lock_release();
     download.active = 0;
     if (!++download.generation) ++download.generation;
     local_irq_enable();
@@ -71,6 +76,96 @@ u32 rdx_file_download_generation(void)
 static int download_owner_valid(const rdx_ble_async_token_t *token)
 {
     return rdx_ble_session_rdx_token_resolve(token, 1) != NULL;
+}
+
+extern int rdx_protocol_download_revoke_try(u32 generation);
+extern int rdx_protocol_send_bulk_data_scoped(u8 *data, u32 length, bool copy, u32 ticket);
+
+static void revoke_retry(void *context);
+
+static void revoke_work(u32 generation)
+{
+    rdx_protocol_download_revoke_try(generation);
+}
+
+static void revoke_retry(void *context)
+{
+    u32 generation = (u32)context;
+    if (generation ? generation != rdx_file_download_generation() :
+        (!loop_ticket || rdx_file_lock_valid(loop_ticket) || !rdx_is_file_transfer_active())) return;
+    int args[] = {(int)revoke_work, 1, (int)generation};
+    if (os_taskq_post_type(DOWNLOAD_TASK, Q_CALLBACK, 3, args))
+        sys_timeout_add(context, revoke_retry, 20);
+}
+
+void rdx_file_download_lock_changed(void)
+{
+    if (download.active && !rdx_file_lock_valid(download.ticket))
+        revoke_retry((void *)download.generation);
+    else if (loop_ticket && !rdx_file_lock_valid(loop_ticket)) revoke_retry(NULL);
+}
+
+int rdx_file_download_revoke_state(u32 generation)
+{
+    const rdx_ble_async_token_t *token;
+    if (!generation) {
+        if (download.active || !loop_ticket || rdx_file_lock_valid(loop_ticket) ||
+            !rdx_is_file_transfer_active()) return 0;
+        token = &loop_owner;
+    } else {
+        if (!download.active || download.generation != generation ||
+            rdx_file_lock_valid(download.ticket)) return 0;
+        token = &download.token;
+    }
+    rdx_ble_link_state_t *link = rdx_ble_session_rdx_token_resolve(token, 1);
+    return link && link->rdx_ccc_configured && rdx_protocol_bulk_frame_busy() ? 2 : 1;
+}
+
+int rdx_file_download_enqueue(u8 *data, u32 length, bool copy)
+{
+    u32 ticket = download.ticket;
+    if (!download.active || !rdx_file_lock_valid(ticket)) return 0;
+    return rdx_protocol_send_bulk_data_scoped(data, length, copy, ticket);
+}
+
+void rdx_file_download_loop_start(void)
+{
+    loop_ticket = rdx_file_lock_rx_ticket();
+    if (!++loop_serial) ++loop_serial;
+    rdx_ble_session_rdx_token_capture(&loop_owner, 1);
+}
+
+int rdx_file_download_loop_post(const char *task, int argc, ReqFileInfo *info)
+{
+    local_irq_disable();
+    u32 ticket = loop_ticket, serial = loop_serial;
+    int allowed = rdx_file_lock_acquire(ticket);
+    local_irq_enable();
+    if (!allowed) {
+        rdx_file_download_lock_changed();
+        return -1;
+    }
+    int result = os_taskq_post_msg(task, 3, info, serial, ticket);
+    if (result) rdx_file_lock_release();
+    return result;
+}
+
+extern void rdx_protocol_recordFileData_indicateByRequestNum(ReqFileInfo *info);
+
+void rdx_file_download_loop_run(ReqFileInfo *info, u32 serial, u32 ticket)
+{
+    if (serial == loop_serial && ticket == loop_ticket && rdx_file_lock_valid(ticket)) {
+        loop_worker_ticket = ticket;
+        rdx_protocol_recordFileData_indicateByRequestNum(info);
+        loop_worker_ticket = 0;
+    }
+    rdx_file_lock_release();
+}
+
+int rdx_file_download_loop_enqueue(u8 *data, u32 length, bool copy)
+{
+    if (!rdx_file_lock_valid(loop_worker_ticket) || loop_ticket != loop_worker_ticket) return 0;
+    return rdx_protocol_send_bulk_data_scoped(data, length, copy, loop_worker_ticket);
 }
 
 /* Preemption stop fence.
@@ -100,8 +195,6 @@ static int download_owner_valid(const rdx_ble_async_token_t *token)
 #define DOWNLOAD_PREEMPT_WAIT_TICKS 200u
 
 /* Supplied by the archive patch: a started frame still has bytes to send. */
-extern int rdx_protocol_bulk_frame_busy(void);
-
 enum { FENCE_IDLE, FENCE_ARMED, FENCE_SENT, FENCE_PENDING };
 
 typedef struct {
@@ -367,6 +460,15 @@ static int download_parse(const u8 *data, u16 length, u32 values[5])
            values[1] && values[3] <= 1 ? 0 : -1;
 }
 
+int rdx_file_download_lock_gate(u8 *data, u16 length)
+{
+    if (rdx_file_lock_rx_ticket()) return 0;
+    u32 values[5] = {0};
+    if (!download_parse(data, length, values) && !values[2]) return 2;
+    rdx_file_lock_denied();
+    return 1;
+}
+
 u32 rdx_file_download_chunk(const ReqFileInfo *request,
                             const uxfile_data_t *file)
 {
@@ -413,7 +515,7 @@ void rdx_file_download_sent(u32 generation, const ReqFileInfo *request,
 static int download_delete_authorized(void *context)
 {
     download_delete_t *request = context;
-    return download_owner_valid(&request->token);
+    return rdx_file_lock_valid(request->ticket) && download_owner_valid(&request->token);
 }
 
 static void download_delete_complete(download_delete_t *request)
@@ -451,6 +553,8 @@ int rdx_file_download_request(u8 *data, u16 length)
     rdx_ble_async_token_t token;
     download_interrupted = 0;
     if (download_parse(data, length, values)) return 3;
+    u32 ticket = rdx_file_lock_rx_ticket();
+    if (values[2] && !ticket) { rdx_file_lock_denied(); return 3; }
 
     local_irq_disable();
     completed = download;
@@ -462,12 +566,17 @@ int rdx_file_download_request(u8 *data, u16 length)
         /* Duplicate completion is harmless, even while deletion is queued. */
         if (!completed.active) return 0;
         if (values[1] != completed.sn || !download_owner_valid(&completed.token)) return 3;
-        if (completed.auto_delete && values[3] && completed.identified &&
+        if (!rdx_file_lock_valid(completed.ticket) && rdx_protocol_bulk_frame_busy()) {
+            rdx_file_download_lock_changed();
+            return 0;
+        }
+        if (completed.ticket == ticket && ticket && completed.auto_delete && values[3] && completed.identified &&
             !completed.failed && completed.next == completed.size &&
             completed.next > completed.offset) {
             request = malloc(sizeof(*request));
             if (request) {
                 request->token = completed.token;
+                request->ticket = ticket;
                 request->sn = completed.sn;
                 memcpy(request->name, completed.name, sizeof(request->name));
                 if (rdx_record_format_delete_acquire()) {
@@ -505,16 +614,19 @@ int rdx_file_download_request(u8 *data, u16 length)
     if (rdx_record_format_service_status() ||
         !rdx_ble_session_rdx_token_capture(&token, 1)) return 3;
     if (completed.active) {
-        if (completed.sn != values[1] || completed.offset != values[4] ||
+        if (completed.ticket != ticket || completed.sn != values[1] || completed.offset != values[4] ||
             completed.auto_delete != values[3] ||
             !download_owner_valid(&completed.token)) return 3;
     } else {
         if (values[2] != 1) return 3;
         local_irq_disable();
+        if (!rdx_file_lock_acquire(ticket)) { local_irq_enable(); rdx_file_lock_denied(); return 3; }
         u32 generation = download.generation + 1;
         memset(&download, 0, sizeof(download));
         download.generation = generation ? generation : 1;
         download.token = token;
+        download.ticket = ticket;
+        loop_ticket = 0;
         download.sn = values[1];
         download.offset = download.next = values[4];
         download.auto_delete = values[3];

@@ -275,6 +275,8 @@ int syscfg_tools_init(void);
 #define     VM_RDX_HOGP_SUBSCRIPTION_B  166
 #define     VM_RDX_RECORD_TONE     167
 #define     VM_RDX_RECORD_SAVE     168
+#define     VM_RDX_FILE_LOCK       172
+#define     VM_RDX_FILE_LOCK_MARK  173
 //---------------------------------------------------------------------------------//
 
 #define     CFG_ONLINE_EQ_DRC_DATA_ID   254//在线调试保存参数的id

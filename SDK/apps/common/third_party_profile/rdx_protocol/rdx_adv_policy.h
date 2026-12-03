@@ -8,6 +8,7 @@ void rdx_adv_policy_changed(void);
 void rdx_adv_policy_enable(void);
 void rdx_adv_policy_disable(void);
 int rdx_adv_policy_business_enter(void);
+int rdx_adv_uxfile_post(const char *task, int argc, ...);
 void rdx_adv_policy_business_exit(void);
 u8 rdx_adv_policy_idle_valid(void); /* 可在中断上下文安全调用，不查询 SDK 状态。 */
 /* 连接态 PA4 资格使用：只读计数，中断上下文安全 */

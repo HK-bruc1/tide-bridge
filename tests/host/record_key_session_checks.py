@@ -11,6 +11,13 @@ typedef unsigned char u8;
 typedef unsigned char uint8_t;
 typedef unsigned short u16;
 typedef unsigned int u32;
+#define RDX_FILE_LOCKED 10
+#define rdx_cdc_source_begin(sn,name) rdx_cdc_source_start(1,1,sn,name)
+#define rdx_cdc_source_list_begin() rdx_cdc_source_begin(0,"")
+u32 factory_cdc_generation(void) { return 1; }
+int rdx_file_lock_valid(u32 ticket) { return ticket==1; }
+int rdx_file_lock_acquire(u32 ticket) { return rdx_file_lock_valid(ticket); }
+void rdx_file_lock_release(void) {}
 typedef int bool;
 #define true 1
 #define false 0

@@ -1,14 +1,26 @@
 """Run the production CDC recording worker with deterministic I/O completion."""
+import ctypes
+import os
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 
+from llvmlite import binding as llvm
 from host_c_test_lib import ROOT, run_c_checks
 
 
 STUBS = r'''
 typedef unsigned char u8;
 typedef unsigned int u32;
+#define RDX_FILE_LOCKED 10
+#define rdx_cdc_source_begin(sn,name) rdx_cdc_source_start(port_generation,access_ticket,sn,name)
+#define rdx_cdc_source_list_begin() rdx_cdc_source_begin(0,"")
+static u32 access_ticket=1, port_generation=1;
+u32 factory_cdc_generation(void) { return port_generation; }
+int rdx_file_lock_valid(u32 ticket) { return ticket && ticket==access_ticket; }
+int rdx_file_lock_acquire(u32 ticket) { return rdx_file_lock_valid(ticket); }
+void rdx_file_lock_release(void) {}
 typedef unsigned long long size_t;
 typedef int FILE;
 typedef int OS_SEM;
@@ -35,7 +47,10 @@ u32 sys_timer_get_ms(void) { return now; }
 void rdx_factory_cdc_wake(void) { ++wakes; }
 int rdx_dut_is_in_mode(void) { return 0; }
 int rdx_factory_audio_owned(void) { return 0; }
-int rdx_app_cdc_file_is_busy(void) { return lease; }
+u8 host_ble_list_loading(void);
+void host_ble_list_seed(void);
+void host_ble_list_finish(void);
+int rdx_app_cdc_file_is_busy(void) { return lease || host_ble_list_loading(); }
 int rdx_app_cdc_file_conflict(void) { return late_conflict; }
 int rdx_storage_lifecycle_business_blocked(void) { return blocked; }
 int rdx_dip_switch_shutdown_pending(void) { return shutdown; }
@@ -94,6 +109,7 @@ static int check_stream_query(int expected) {
     return 0;
 }
 static void reset(void) {
+    access_ticket=port_generation=1;
     memset(&source,0,sizeof(source));
     now=position=0;
     file_size=10000;
@@ -152,6 +168,12 @@ int test_source_large_stream(void) {
     return 0;
 }
 int test_source_late_completion(void) {
+    for(int detach=0;detach<=1;detach++) {
+        reset(); CHECK(!rdx_cdc_source_list_begin());
+        if(detach) ++port_generation; else ++access_ticket;
+        source_work(); CHECK(!list_opens && !reads);
+        rdx_cdc_source_release(); CHECK(!lease);
+    }
     reset(); CHECK(!rdx_cdc_source_begin(7,"abc.raw"));
     detach_open=1; source_work(); rdx_cdc_source_service();
     CHECK(!source.busy && !handles && !reads && closes==1 && releases==1);
@@ -216,6 +238,20 @@ int test_source_admission(void) {
     CHECK(!rdx_cdc_source_shutdown() && !lease && !handles);
     return 0;
 }
+int test_ble_list_handoff(void) {
+    reset();
+    host_ble_list_seed();
+    CHECK(host_ble_list_loading() && rdx_cdc_source_list_begin()==2 && !lease);
+    host_ble_list_finish();
+    CHECK(rdx_cdc_source_list_begin()==0 && lease);
+    source_work();
+    CHECK(list_opens==1 && source.opened && source.size==2);
+    CHECK(!rdx_cdc_source_shutdown() && !lease);
+    host_ble_list_finish();
+    access_ticket=0;
+    CHECK(rdx_cdc_source_list_begin()==RDX_FILE_LOCKED && !lease);
+    return 0;
+}
 int test_source_query_deadlines_and_stale_error(void) {
     reset(); source.error=7; source.closed=2;
     CHECK(!check_stream_query(0)); /* A released reader has no quarantine ownership. */
@@ -232,13 +268,59 @@ int test_source_query_deadlines_and_stale_error(void) {
 '''
 
 
+def list_cleanup_runtime(folder):
+    archive = os.environ.get('RDX_TEST_ARCHIVE', str(folder / 'librdxApp_patched.a'))
+    member = subprocess.check_output(
+        ['C:/JL/pi32/bin/llvm-ar.exe', 'p', archive, 'rdx_uxfile.c.o'], timeout=60)
+    ir = subprocess.run(['C:/JL/pi32/bin/opt.exe', '-strip-debug', '-S', '-o', '-', '-'],
+                        input=member, check=True, capture_output=True, timeout=60).stdout.decode()
+    descriptor = re.search(r'^%struct\.uxfile_datfile_info_t = type .+$', ir, re.M)[0]
+    fixture = descriptor + r'''
+@list_byte = global i8 0
+@uxDatFileInfo = global %struct.uxfile_datfile_info_t zeroinitializer
+@frees = global i32 0
+define void @host_ble_list_seed() {
+ store %struct.uxfile_datfile_info_t { i8* @list_byte, i32 486, i32 26, i32 460, i32 2, i32 2, i32 1, i8 1 }, %struct.uxfile_datfile_info_t* @uxDatFileInfo
+ ret void
+}
+define void @local_irq_disable(...) { ret void }
+define void @local_irq_enable(...) { ret void }
+define internal void @free(i8* %buffer) {
+ %previous = load i32, i32* @frees
+ %count = add i32 %previous, 1
+ store i32 %count, i32* @frees
+ ret void
+}
+'''
+    for name in ('rdx_uxfile_datFileInfo_sendBuf_free', 'rdx_uxfile_is_datFileInfo_loading'):
+        body = re.search(r'^define [^\n]*@' + name + r'\(.*?^}', ir, re.M | re.S)[0]
+        fixture += re.sub(r', ![\w.]+ !\d+| #\d+', '', body) + '\n'
+    llvm.initialize_native_target()
+    llvm.initialize_native_asmprinter()
+    target = llvm.Target.from_default_triple().create_target_machine()
+    module = llvm.parse_assembly(fixture)
+    module.triple = llvm.get_default_triple()
+    module.data_layout = str(target.target_data)
+    module.verify()
+    engine = llvm.create_mcjit_compiler(module, target)
+    engine.finalize_object()
+    return engine
+
+
 def run_source_checks():
     folder = ROOT / 'SDK/apps/common/third_party_profile/rdx_protocol'
+    engine = list_cleanup_runtime(folder)
+    llvm.add_symbol('host_ble_list_seed', engine.get_function_address('host_ble_list_seed'))
+    llvm.add_symbol('host_ble_list_loading', engine.get_function_address('rdx_uxfile_is_datFileInfo_loading'))
+    llvm.add_symbol('host_ble_list_finish', engine.get_function_address('rdx_uxfile_datFileInfo_sendBuf_free'))
     source = re.sub(r'^#include.*$', '', (folder / 'rdx_cdc_source.c').read_text(encoding='utf-8'), flags=re.M)
     with tempfile.TemporaryDirectory(prefix='cdc_source_') as directory:
         path = Path(directory) / 'source.c'
         path.write_text(STUBS + source + TESTS, encoding='utf-8')
-        run_c_checks(path, ('test_source_stream', 'test_source_large_stream', 'test_source_late_completion',
-                           'test_source_faults', 'test_source_admission',
+        run_c_checks(path, ('test_ble_list_handoff', 'test_source_stream', 'test_source_large_stream',
+                           'test_source_late_completion', 'test_source_faults', 'test_source_admission',
                            'test_source_query_deadlines_and_stale_error'), native=True)
-    print('PASS: actual recording worker: double buffer, late open/read, close quarantine, deadlines, shutdown')
+    assert ctypes.c_int.from_address(engine.get_global_value_address('frees')).value == 1
+    fields_size = ctypes.sizeof(ctypes.c_void_p) + 6 * ctypes.sizeof(ctypes.c_uint32) + 1
+    assert ctypes.string_at(engine.get_global_value_address('uxDatFileInfo'), fields_size) == bytes(fields_size)
+    print('PASS: BLE list cleanup to CDC admission, double buffer, late open/read, close quarantine, deadlines, shutdown')

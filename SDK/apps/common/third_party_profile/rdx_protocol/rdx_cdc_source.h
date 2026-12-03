@@ -3,9 +3,9 @@
 #include "app_config.h"
 #include "typedef.h"
 #if TCFG_T2620_CDC_FILE_ENABLE
-int rdx_cdc_source_begin(u32 sn, const char *name);
-int rdx_cdc_source_list_begin(void);
+int rdx_cdc_source_start(u32 generation, u32 ticket, u32 sn, const char *name);
 int rdx_cdc_source_busy(void);
+u32 rdx_cdc_source_ticket(void);
 int rdx_cdc_source_stream_blocked(void);
 void rdx_cdc_source_cancel(void);
 void rdx_cdc_source_release(void);

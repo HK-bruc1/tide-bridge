@@ -1,5 +1,6 @@
 #include "rdx_cdc_file.h"
 #include "rdx_cdc_source.h"
+#include "rdx_file_lock.h"
 #include "rdx_factory_audio.h"
 #include "rdx_dut.h"
 #include "usb/device/usb_factory_cdc.h"
@@ -47,7 +48,7 @@ static const u32 cdc_crc_table[256] = {
 };
 static struct {
     u32 generation, id, size, block, offset, crc, since, progress;
-    u32 length, sent, payload, next_crc;
+    u32 length, sent, payload, next_crc, ticket;
     u8 active, terminal, error, deferred, recording;
     u8 frame[CDC_FILE_BLOCK + 24];
 } file_stream;
@@ -99,6 +100,7 @@ void rdx_cdc_file_session(u32 generation)
 static void file_stop(u8 error)
 {
     if (file_stream.terminal && file_stream.sent) return;
+    if (file_stream.error == RDX_FILE_LOCKED && error != RDX_FILE_LOCKED) return;
     file_stream.terminal = 0;
     file_stream.error = error;
     if (file_stream.recording) rdx_cdc_source_cancel();
@@ -113,6 +115,7 @@ static void file_source_start(u32 generation, char *out, unsigned capacity)
     file_stream.block = 4096;
     file_stream.progress = file_stream.since = sys_timer_get_ms();
     file_stream.active = file_stream.recording = 1;
+    file_stream.ticket = rdx_cdc_source_ticket();
     snprintf(out, capacity, "*DEV#file#accepted#%u#1#\r\n", file_stream.id);
 }
 
@@ -129,6 +132,8 @@ int rdx_cdc_file_command(u32 generation, const char *line, int invalid, char *ou
             else if (!file_stream.deferred) file_stream.deferred = 9;
         } else if (!file_stream.deferred) {
             file_stream.deferred = invalid ? 1 : 2;
+            if (!invalid && (!strcmp(line,"*APP#file#list#") || !strncmp(line,"*APP#file#get#",14)) &&
+                !rdx_file_lock_ticket()) file_stream.deferred = RDX_FILE_LOCKED;
         }
         out[0] = 0;
         return 1;
@@ -169,9 +174,11 @@ int rdx_cdc_file_command(u32 generation, const char *line, int invalid, char *ou
     } else
 #endif
     if (!invalid && !strcmp(line, "*APP#file#list#")) {
-        if (!generation || file_next_id == 0xffffffffu) error = 8;
+        u32 ticket = rdx_file_lock_ticket();
+        if (!ticket) error = RDX_FILE_LOCKED;
+        else if (!generation || generation != factory_cdc_generation() || file_next_id == 0xffffffffu) error = 8;
         else if (rdx_factory_audio_tx_pending(generation)) error = 2;
-        else error = rdx_cdc_source_list_begin();
+        else error = rdx_cdc_source_start(generation, ticket, 0, "");
         if (!error) {
             file_source_start(generation, out, capacity);
             return 1;
@@ -190,9 +197,11 @@ int rdx_cdc_file_command(u32 generation, const char *line, int invalid, char *ou
             if (length >= 3 && length <= 6 && !strcmp(cursor + length, ".raw#")) {
                 memcpy(name, cursor, length + 4);
                 name[length + 4] = 0;
-                if (!generation || file_next_id == 0xffffffffu) error = 8;
+                u32 ticket = rdx_file_lock_ticket();
+                if (!ticket) error = RDX_FILE_LOCKED;
+                else if (!generation || generation != factory_cdc_generation() || file_next_id == 0xffffffffu) error = 8;
                 else if (rdx_factory_audio_tx_pending(generation)) error = 2;
-                else error = rdx_cdc_source_begin(sn, name);
+                else error = rdx_cdc_source_start(generation, ticket, sn, name);
                 if (!error) {
                     file_source_start(generation, out, capacity);
 #if TCFG_T2620_FACTORY_USB_CDC_LOG_LEVEL
@@ -263,7 +272,14 @@ void rdx_cdc_file_service(u32 generation)
     /* 仅限制传输停滞时间，不限制持续推进的录音下载总时长。 */
     if ((u32)(sys_timer_get_ms() - file_stream.progress) >= CDC_FILE_IDLE_TIMEOUT) file_stop(7);
     for (unsigned budget = 0; budget < 32; ++budget) {
+        if (file_stream.recording && file_stream.error != RDX_FILE_LOCKED &&
+            !rdx_file_lock_valid(file_stream.ticket)) file_stop(RDX_FILE_LOCKED);
         if (!file_stream.length && !file_frame()) return;
+        if (file_stream.recording && !file_stream.sent && !file_stream.error &&
+            !rdx_file_lock_valid(file_stream.ticket)) {
+            file_stop(RDX_FILE_LOCKED);
+            continue;
+        }
         u32 length = file_stream.length - file_stream.sent;
         if (length > 256) length = 256;
         int result = factory_cdc_stream_send(generation, file_stream.frame + file_stream.sent, length);

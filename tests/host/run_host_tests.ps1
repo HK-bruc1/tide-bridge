@@ -30,6 +30,7 @@ $Behavior = @(
     'test_lowpower_lrc.py',
     'test_protocol_recv.py',
     'test_flashnote.py',
+    'test_file_lock.py',
     'test_amp_output.py',
     'test_record_tone.py',
     'test_volume.py',

@@ -1,4 +1,6 @@
 #include "rdx_cdc_source.h"
+#include "rdx_file_lock.h"
+#include "usb/device/usb_factory_cdc.h"
 #include "rdx_record_format.h"
 #include "rdx_storage_lifecycle.h"
 #include "rdx_app.h"
@@ -17,7 +19,7 @@ static struct {
     volatile u8 busy, abort, closed, error, detached, operation;
     u8 created, head, tail, opened;
     volatile u8 ready[2];
-    u32 length[2], size, offset, sn;
+    u32 length[2], size, offset, sn, ticket, generation;
     u32 open_ms, read_ms, read_max_ms, reads;
     volatile u32 since;
     char name[12];
@@ -58,6 +60,8 @@ static void source_close(void)
 static void source_work(void)
 {
     if (!source.busy || source.closed) return;
+    if (!rdx_file_lock_valid(source.ticket) || source.generation != factory_cdc_generation())
+        source.abort = 1;
     if (!source.opened && !source.abort) {
         source_operation(1);
         void *handle = NULL;
@@ -74,6 +78,7 @@ static void source_work(void)
         source.operation = 0;
     }
     while (!source.abort && !source.error && source.offset < source.size) {
+        if (!rdx_file_lock_valid(source.ticket) || source.generation != factory_cdc_generation()) break;
         u8 slot = source.tail;
         if (source.ready[slot]) return;
         u32 length = MIN(SOURCE_BLOCK, source.size - source.offset);
@@ -113,6 +118,11 @@ int rdx_cdc_source_busy(void)
     return source.busy;
 }
 
+u32 rdx_cdc_source_ticket(void)
+{
+    return source.ticket;
+}
+
 int rdx_cdc_source_stream_blocked(void)
 {
     /* Admission only: never service, wake, cancel or release a reader here. */
@@ -125,8 +135,10 @@ int rdx_cdc_source_stream_blocked(void)
     return blocked;
 }
 
-int rdx_cdc_source_begin(u32 sn, const char *name)
+int rdx_cdc_source_start(u32 generation, u32 ticket, u32 sn, const char *name)
 {
+    if (!rdx_file_lock_valid(ticket)) return RDX_FILE_LOCKED;
+    if (!generation || generation != factory_cdc_generation()) return 8;
     if (source.busy && source.closed == 2) return 8;
     if (source.busy || rdx_dut_is_in_mode() || rdx_factory_audio_owned() ||
         rdx_app_cdc_file_is_busy()) return 2;
@@ -139,9 +151,14 @@ int rdx_cdc_source_begin(u32 sn, const char *name)
         }
         source.created = 1;
     }
-    if (rdx_record_format_download_acquire()) return 2;
+    if (!rdx_file_lock_acquire(ticket)) return RDX_FILE_LOCKED;
+    if (rdx_record_format_download_acquire()) {
+        rdx_file_lock_release();
+        return 2;
+    }
     if (rdx_app_cdc_file_conflict()) {
         rdx_record_format_download_release();
+        rdx_file_lock_release();
         return 2;
     }
     source.abort = source.closed = source.error = source.detached = source.operation = 0;
@@ -149,6 +166,8 @@ int rdx_cdc_source_begin(u32 sn, const char *name)
     source.size = source.offset = 0;
     source.open_ms = source.read_ms = source.read_max_ms = source.reads = 0;
     source.sn = sn;
+    source.ticket = ticket;
+    source.generation = generation;
     strcpy(source.name, name);
     source.handle = NULL;
     source.busy = 1;
@@ -163,11 +182,6 @@ void rdx_cdc_source_cancel(void)
     if (!source.busy || source.abort) return;
     source.abort = 1;
     os_sem_post(&source.wake);
-}
-
-int rdx_cdc_source_list_begin(void)
-{
-    return rdx_cdc_source_begin(0, "");
 }
 
 void rdx_cdc_source_release(void)
@@ -192,6 +206,7 @@ void rdx_cdc_source_service(void)
     if (source.closed == 1 && source.detached) {
         rdx_record_format_download_release();
         source.busy = 0;
+        rdx_file_lock_release();
     }
 }
 

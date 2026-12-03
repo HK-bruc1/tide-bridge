@@ -35,6 +35,10 @@ foreach ($Tool in @($Clang, $Ar, $Nm)) {
 }
 
 $ActualInputSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $InputArchive).Hash
+$VmArchive = Join-Path $PSScriptRoot '../../SDK/cpu/br28/liba/vm.a'
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $VmArchive).Hash -ne '0A1AFFB3A732A700985D4CB5D2109E8CE1A3F92DE9EC8075ABA30CBFFDE603C4') {
+    throw 'Re-review the vm_status directory ABI and missing-versus-corrupt handling before changing vm.a.'
+}
 if ($ActualInputSha256 -ne $ExpectedInputSha256) {
     throw "Unsupported librdxApp.a revision. Expected SHA-256 $ExpectedInputSha256, got $ActualInputSha256."
 }
@@ -201,6 +205,8 @@ define zeroext i8 @rdx_uxfile_is_scan_active() local_unnamed_addr #4 !dbg !6111 
     $Ir = Update-RdxAdvIr $Ir
     . (Join-Path $ModuleRoot 'patch_librdxApp_cache.ps1')
     $Ir = Update-RdxCacheIr $Ir
+    . (Join-Path $ModuleRoot 'patch_librdxApp_filelock.ps1')
+    $Ir = Update-RdxFileLockUxIr $Ir
 
     $Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
     [IO.File]::WriteAllText($PatchedIrPath, $Ir, $Utf8NoBom)
@@ -224,6 +230,7 @@ define zeroext i8 @rdx_uxfile_is_scan_active() local_unnamed_addr #4 !dbg !6111 
     . (Join-Path $ModuleRoot 'patch_librdxApp_protocol.ps1')
     $ProtocolText = Update-RdxProtocolIr ([IO.File]::ReadAllText($ProtocolIr))
     $ProtocolText = Update-RdxDownloadProtocolIr $ProtocolText
+    $ProtocolText = Update-RdxFileLockProtocolIr $ProtocolText
     [IO.File]::WriteAllText($ProtocolIr, $ProtocolText, $Utf8NoBom)
     Invoke-CheckedTool $Clang @('-c', '-emit-llvm', '-target', 'pi32v2', '-mcpu=r3', '-x', 'ir', $ProtocolIr, '-o', $ProtocolObject)
     Push-Location $TempDir
