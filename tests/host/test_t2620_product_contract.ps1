@@ -118,4 +118,15 @@ foreach ($entry in $expectedHashes.GetEnumerator()) {
 Assert-Contract 'PREBUILT_ARCHIVE_PINS' $archivePinsOk `
     'SDK Makefile must link librdxApp_patched.a and all pinned prebuilt archives must match their audited SHA-256 hashes'
 
+$Poweroff = Read-RepoFile $RepoRoot 'SDK\apps\earphone\mode\bt\poweroff.c'
+$RdxApp = Read-RepoFile $RepoRoot 'SDK\apps\common\third_party_profile\rdx_protocol\rdx_app.c'
+$sharedPoweroff = Get-SourceSlice $Poweroff 'static void begin_soft_poweroff(' 'void sys_enter_soft_poweroff('
+$factoryResetOk = $RdxApp -match '(?s)\bvoid rdx_app_reset_delay_cb\([^)]*\)\s*\{[^{}]*\bsys_enter_factory_reset\(\);\s*\}' -and
+                  $Poweroff -match '(?s)\bvoid sys_enter_factory_reset\(void\)\s*\{[^{}]*\bbegin_soft_poweroff\(POWEROFF_RESET\);\s*\}' -and
+                  $Poweroff -match '(?s)\bvoid sys_enter_soft_poweroff\([^)]*\)\s*\{[^{}]*usb_otg_online\(0\);[^{}]*if\s*\(otg_status == SLAVE_MODE && get_power_on_status\(\)\)\s*\{\s*return;\s*\}\s*#endif\s*begin_soft_poweroff\(reason\);' -and
+                  $sharedPoweroff -notmatch '\busb_otg_online\s*\(' -and
+                  (Test-TokensInOrder $sharedPoweroff @('if (app_var.goto_poweroff_flag)', 'usb_factory_shutdown();', 'USER_CTRL_POWER_OFF', 'wait_exit_btstack_flag'))
+Assert-Contract 'FACTORY_RESET_WITH_USB' $factoryResetOk `
+    'Committed factory resets must reach controlled reset; ordinary requests must still honor the USB slave + DIP ON veto'
+
 Write-Host 'T2620 product contracts passed.'

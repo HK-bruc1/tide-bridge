@@ -47,6 +47,7 @@
 #include "user_cfg.h"
 #include "key_event_deal.h"
 #include "app_power_manage.h"
+#include "poweroff.h"
 #include "app_tone.h"
 #include "audio_config.h"
 #include "effects/eq_config.h"
@@ -276,7 +277,6 @@ extern void sd_set_power(u8 enable);
 extern void power_set_soft_poweroff();
 extern void rdx_protocol_task_free(void);
 extern void rdx_uxfile_task_free(void);
-extern void sys_enter_soft_poweroff(enum poweroff_reason reason);
 extern int rdx_ble_server_reset_local_name(void);
 // OLED 功能已删除
 extern void xxp_uart_set_wifi_default_flag(bool flag);
@@ -705,8 +705,7 @@ void rdx_app_reset_delay_cb(void *priv)
     /*----------------------------------------------------------------*/
     /* Code Body													  */
     /*----------------------------------------------------------------*/
-    //do power off.
-    sys_enter_soft_poweroff(POWEROFF_RESET);
+    sys_enter_factory_reset();
 }
 
 /**************************************************************************

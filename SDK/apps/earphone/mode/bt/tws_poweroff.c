@@ -389,4 +389,9 @@ void sys_enter_soft_poweroff(enum poweroff_reason reason)
     g_bt_detach_timer = sys_timer_add((void *)reason, wait_exit_btstack_flag, 50);
 }
 
+void sys_enter_factory_reset(void)
+{
+    sys_enter_soft_poweroff(POWEROFF_RESET);
+}
+
 #endif

@@ -19,7 +19,7 @@ python -X utf8 -m unittest -b test_factory_station test_cdc_file
 
 | Suite | Boundary covered |
 | --- | --- |
-| `test_t2620_product_contract.ps1` | DIP/Flash/pin ownership, PE5/PA4/PA0 redlines, boot storage preservation, LRC/VCM config, dual-ACL topology, pinned `.a` SHA-256 |
+| `test_t2620_product_contract.ps1` | DIP/Flash/pin ownership, PE5/PA4/PA0 redlines, boot storage preservation, LRC/VCM config, dual-ACL topology, pinned `.a` SHA-256, factory reset vs. ordinary shutdown with USB online |
 | `test_hogp_profile_contract.ps1` | HID GATT handles, 70-byte Report Map, security/encryption flags, CCC/Control Point boundary, peer-scoped bonded CCC |
 | `test_record_format.py` | Real `rdx_record_format.c` + cJSON metadata, DAT recovery, space reserve, SN counter, short/empty cleanup, raw sequential write/resume |
 | `test_file_lock.py` | Real `rdx_file_lock.c` authorization, VM persistence across reboot and unbind, stale list rejection, format-only clear |

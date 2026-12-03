@@ -261,18 +261,8 @@ static void wait_exit_btstack_flag(void *_reason)
 }
 
 
-void sys_enter_soft_poweroff(enum poweroff_reason reason)
+static void begin_soft_poweroff(enum poweroff_reason reason)
 {
-    /* 存储错误不得否决用户拨动开关发起的 OFF 请求。 */
-    log_info("===> sys_enter_soft_poweroff: %d, app_var.goto_poweroff_flag: %d\n", reason, app_var.goto_poweroff_flag);
-
-#if ((TCFG_OTG_MODE & OTG_SLAVE_MODE) && (TCFG_OTG_MODE & OTG_CHARGE_MODE))
-    u32 otg_status = usb_otg_online(0);
-    if (otg_status == SLAVE_MODE && get_power_on_status()) {
-        return;
-    }
-#endif
-
     if (app_var.goto_poweroff_flag) {
         return;
     }
@@ -319,6 +309,26 @@ void sys_enter_soft_poweroff(enum poweroff_reason reason)
 #endif
 
     g_bt_detach_timer = sys_timer_add((void *)reason, wait_exit_btstack_flag, 50);
+}
+
+void sys_enter_soft_poweroff(enum poweroff_reason reason)
+{
+    /* 存储错误不得否决用户拨动开关发起的 OFF 请求。 */
+    log_info("===> sys_enter_soft_poweroff: %d, app_var.goto_poweroff_flag: %d\n", reason, app_var.goto_poweroff_flag);
+
+#if ((TCFG_OTG_MODE & OTG_SLAVE_MODE) && (TCFG_OTG_MODE & OTG_CHARGE_MODE))
+    u32 otg_status = usb_otg_online(0);
+    if (otg_status == SLAVE_MODE && get_power_on_status()) {
+        return;
+    }
+#endif
+    begin_soft_poweroff(reason);
+}
+
+void sys_enter_factory_reset(void)
+{
+    log_info("factory reset: controlled restart requested, goto_poweroff_flag=%d\n", app_var.goto_poweroff_flag);
+    begin_soft_poweroff(POWEROFF_RESET);
 }
 
 #endif // (TCFG_USER_TWS_ENABLE == 0)

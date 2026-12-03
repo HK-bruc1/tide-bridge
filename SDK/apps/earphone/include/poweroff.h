@@ -13,6 +13,7 @@ enum poweroff_reason {
 
 
 void sys_enter_soft_poweroff(enum poweroff_reason reason);
+void sys_enter_factory_reset(void);
 
 void sys_auto_shut_down_disable(void);
 
