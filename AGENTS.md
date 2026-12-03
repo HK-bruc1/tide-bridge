@@ -70,27 +70,21 @@ Host-side software tests (Windows, from the repository root):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\host\run_host_tests.ps1
 ```
 
-This is also the VS Code default test task `test: host software`. It runs 25 independent modules (4 source contracts + 21 behavioral suites), continues after failures, and exits nonzero if any module fails. Use `-Suite contracts` or `-Suite behavior` for a focused run. Behavioral harnesses need Python with `llvmlite`, the JL compiler, and PowerShell 5.1. Coverage and on-device limits: `tests/host/README.md`.
+This is also the VS Code default test task `test: host software`. It runs 7 independent modules (2 source contracts + 5 behavioral suites), continues after failures, and exits nonzero if any module fails. Use `-Suite contracts` or `-Suite behavior` for a focused run. The three C behavioral suites need Python with `llvmlite`, the JL compiler, and PowerShell 5.1; `test_factory_station.py` and `test_cdc_file.py` need Python standard library only. Scope and limits: `tests/host/README.md`.
 
 Source contracts:
 
-- `test_t2620_product_contract.ps1` — T2620 configuration, USB/storage ownership, power-off cleanup
+- `test_t2620_product_contract.ps1` — DIP/Flash/pin ownership, boot storage preservation, LRC/VCM config, dual-ACL topology, pinned `.a` SHA-256
 - `test_hogp_profile_contract.ps1` — HOGP bytes, layout, security boundary, peer-scoped bonded CCC
-- `test_rdx_transport_contract.ps1` — two-wrapper topology, owner-scoped routing, unified advertising
-- `test_rdx_lifecycle_contract.ps1` — reconnect state machine, FIFO barrier, single-command RDX release
 
-Notable behavioral harnesses:
+Behavioral suites:
 
-- `test_file_lock.py` — file-lock persistence across reboot and non-formatting unbind (even if authorized), stale BLE list work and format-only clearing. Only a confirmed recording-storage format clears the lock; factory reset does not. See `docs/10-16.BLE与CDC录音文件访问锁方案.md`.
-- `test_hogp_hold.py` — HOGP hold/scan/FIFO/session, hot-apply release, recording key sessions, no periodic timer while online idle
-- `test_flashnote.py` — flashnote parser, stream-only state, session ownership, busy responses and release barriers
-- `test_keymap_factory_reset.py` — keymap persistence and factory defaults
-- `test_record_tone.py` — shared `rectone`/`recsave` GET/SET, VM durability, busy gates and token-bound request/ACK; APP/F18 no-file recording is covered by `test_hogp_hold.py`
-- `test_ble_entry.py` — single-ACL always-fast second entry, advertising-close confirmation, fault isolation (an advertising set consumed by a link that dropped before app_core evaluation is not a fault); pins the reviewed `btstack.a` / `btctrler.a` ABI (re-review on library upgrade, do not just replace hashes)
-- `test_cache_flush.py`, `test_record_format.py` — on-demand cache flush and record-format patch library
-- `test_lowpower_lrc.py` — LRC sleep-clock configuration, board init, probe-switch rejection, boot clock refurbish
+- `test_record_format.py` — `rdx_record_format.c` + cJSON metadata, DAT recovery, space reserve, SN reservation, raw sequential write/resume
+- `test_file_lock.py` — file-lock authorization, persistence across reboot and non-formatting unbind, format-only clearing (`docs/10-16.BLE与CDC录音文件访问锁方案.md`)
+- `test_keymap_factory_reset.py` — keymap codec/A-B persistence, factory reset defaults, playback volume reset
+- `test_factory_station.py`, `test_cdc_file.py` — `CDC-test.bat` station flow and CDF1 binary receiver
 
-Host tests do not replace on-device validation (HCI/RF timing, sleep, current measurement). There is no firmware unit-test framework.
+Host tests do not replace on-device validation (HCI/RF timing, RTOS concurrency, sleep, current measurement). There is no firmware unit-test framework.
 
 ## Architecture
 

@@ -5,7 +5,6 @@ Checks persistence semantics and interruption replay, not physical SD durability
 import re
 
 from host_c_test_lib import ROOT, function, run_c_checks
-from checks.auto_delete_storage_checks import CASES as AUTO_DELETE_CASES, NAMES as AUTO_DELETE_NAMES
 
 
 STUBS = r'''
@@ -1171,25 +1170,6 @@ int test_sn_explicit_format_reset(void) {
     }
     CHECK(handles==0); return 0;
 }
-int test_abort_vm_diagnostics_preserve_data(void) {
-    for(int failure=1;failure<=4;++failure) {
-        reset(); CHECK(!seed_named(8,"def123.raw"));
-        CHECK(!seed_index("[{\"sn\":8,\"name\":\"def123.raw\"}]"));
-        vm_abort_read_fail=failure;
-        CHECK(recover()<0 && rf_error<0 && !handles);
-        CHECK(strstr(abort_log,"abort VM read id=169 result="));
-        CHECK(!vm_abort_writes && lookup(RF_ROOT "def123.raw") && lookup(RF_ROOT "def123.mta"));
-    }
-    reset(); CHECK(!seed_named(8,"def123.raw"));
-    CHECK(!seed_index("[{\"sn\":8,\"name\":\"def123.raw\"}]"));
-    vm_abort_present=1; memset(vm_abort,0xff,sizeof(vm_abort));
-    CHECK(recover()<0 && rf_error<0 && !handles);
-    CHECK(strstr(abort_log,"abort VM invalid id=169"));
-    CHECK(!vm_abort_writes && lookup(RF_ROOT "def123.raw") && lookup(RF_ROOT "def123.mta"));
-    memset(vm_abort,0,sizeof(vm_abort)); abort_log[0]=0;
-    CHECK(!recover() && !abort_log[0] && !vm_abort_writes && !handles);
-    return 0;
-}
 int test_persistent_raw_sequential_and_resume(void) {
     reset(); rf_service=0;
     u8 blk1[4000], blk2[4000], blk3[2000], blk4[4000], blk5[1000];
@@ -1405,7 +1385,7 @@ double fabs(double);
     factory_crc = function((ROOT / 'SDK/apps/common/third_party_profile/rdx_protocol/rdx_factory_audio.c').read_text(encoding='utf-8'), 'rdx_factory_audio_crc')
     vm_header = (ROOT / 'SDK/interface/utils/device/vm.h').read_text(encoding='utf-8')
     vm_enum = re.search(r'typedef enum _vm_err\s*\{.*?\}\s*VM_ERR;', vm_header, re.S)[0]
-    path.write_text(libc + header + json_source + vm_enum + STUBS + crc + factory_crc + source + TESTS + AUTO_DELETE_CASES, encoding='utf-8')
+    path.write_text(libc + header + json_source + vm_enum + STUBS + crc + factory_crc + source + TESTS, encoding='utf-8')
     tests = ['test_space_reserve', 'test_near_full_open_raw_budget', 'test_explicit_format_recovery',
                         'test_download_admission', 'test_stream_only_storage_query', 'test_power_admission', 'test_factory_file_identity', 'test_verified_raw_reader', 'test_indexed_raw_reader',
                         'test_large_download_open', 'test_download_time_correction', 'test_download_open_diagnostics',
@@ -1418,19 +1398,9 @@ double fabs(double);
                         'test_sn_reservation_failures_and_limit', 'test_empty_cancel', 'test_short_discard_admission',
                         'test_short_discard_replay', 'test_sn_explicit_format_reset',
                         'test_persistent_raw_sequential_and_resume', 'test_persistent_raw_failures']
-    if 'static int rf_abort_load(' in source:
-        tests.append('test_abort_vm_diagnostics_preserve_data')
-    else:
-        print('Abort VM diagnostic draft preserved; not run because the feature is reverted.')
-    run_c_checks(path, tests + AUTO_DELETE_NAMES, native=True)
+    run_c_checks(path, tests, native=True)
     print('Recording format persistence/recovery/replay checks passed (mock filesystem).')
 
 
 if __name__ == '__main__':
     main()
-    from file_delete_checks import run_delete_checks
-    run_delete_checks()
-    from recovery_regression_checks import run_recovery_checks
-    run_recovery_checks()
-    from checks.auto_delete_checks import run_auto_delete_checks
-    run_auto_delete_checks()

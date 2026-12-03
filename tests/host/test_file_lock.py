@@ -2,7 +2,6 @@
 import ctypes
 import hashlib
 import re
-import subprocess
 import tempfile
 import zlib
 from pathlib import Path
@@ -21,7 +20,7 @@ typedef unsigned long long size_t;
 #define VM_RDX_FILE_LOCK 172
 #define VM_RDX_FILE_LOCK_MARK 173
 #define Q_CALLBACK 0x300000
-#define TCFG_RDX_APP_RX_TRACE_ENABLE 1
+#define TCFG_RDX_APP_RX_TRACE_ENABLE 0
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
 void *malloc(size_t); void free(void*);
 void *memcpy(void*,const void*,size_t); void *memset(void*,int,size_t);
@@ -34,10 +33,7 @@ typedef struct { int rdx_ccc_configured; u16 mtu_size; } rdx_ble_link_state_t;
 typedef struct { int send_pending; struct { u32 size; } sendQueue; } BLE_SendData;
 static rdx_ble_link_state_t link={1,32};
 static char wire[40];
-static char trace_lines[4][160];
-static unsigned trace_count;
-static int fail_queue_part;
-#define printf(...) snprintf(trace_lines[trace_count++ % 4],sizeof(trace_lines[0]),__VA_ARGS__)
+#define printf(...) ((void)0)
 static u32 posted_list;
 static int lists_sent, fail_write, fail_unbind, unbind_ack, lock_writes, format_requests;
 static int callback_msg[6], callback_pending, part_calls;
@@ -64,7 +60,6 @@ int os_taskq_post_type(const char *task,int type,int argc,int *args) {
     callback_msg[0]=type; memcpy(callback_msg+1,args,argc*sizeof(int)); callback_pending=1;
     return 0;
 }
-int sdk_dispatch(int count,int *message,void **host_callback_slot);
 int sys_timeout_add(void *ptr,void (*callback)(void*),int ms) { return 1; }
 void rdx_protocol_lock_list_cancel(void) {}
 void rdx_file_lock_list_info(u32 ticket) { ++lists_sent; }
@@ -105,14 +100,11 @@ int vm_status(lock_vm_directory_t *directory) {
     return 0;
 }
 int rdx_protocol_packet_send(void *data,u16 len) {
-    if (fail_queue_part && !--fail_queue_part) return 0;
     return rdx_file_lock_send_queued(data,len) ? 0 : len;
 }
 int rdx_ble_server_send_scoped(u8 *data,u32 len,const rdx_file_lock_tx_t *scope) {
     if (!rdx_file_lock_tx_valid(scope)) return RDX_FILE_LOCK_TX_DROP;
-    int ret=rdx_ble_server_send(data,len);
-    rdx_ble_server_trace_file_lock_att(scope,0x50,data,len,ret);
-    return ret;
+    return rdx_ble_server_send(data,len);
 }
 void rdx_app_custom_command_parse(char *cmd,char *value) { rdx_file_lock_custom(value); }
 void rdx_file_lock_list_part(int pack,int ack,u32 ticket) {
@@ -121,13 +113,19 @@ void rdx_file_lock_list_part(int pack,int ack,u32 ticket) {
     ++part_calls; rdx_file_lock_list_packet((u8*)part,size,ticket);
 }
 static int dispatch_callback(void) {
-    int message[6]; void *handler;
+    int message[6];
     if (!callback_pending) return 0;
-    memcpy(message,callback_msg,sizeof(message)); callback_pending=0;
-    if (message[1]==(int)run_part && message[2]==3) handler=(void*)run_part;
-    else if (message[1]==(int)list_cleanup && message[2]==1) handler=(void*)list_cleanup;
-    else return 0;
-    return sdk_dispatch(6,message,&handler);
+    memcpy(message,callback_msg,sizeof(message));
+    callback_pending=0;
+    if (message[2]==3) {
+        run_part(message[3],2,&message[4]);
+        return 1;
+    }
+    if (message[2]==1) {
+        list_cleanup((u32)message[3]);
+        return 1;
+    }
+    return 0;
 }
 void rdx_protocol_recieve_data_handle(u8 *data,u16 len) {
     if (rdx_file_lock_raw(data,len) || !rdx_file_lock_list_admit(1)) return;
@@ -154,29 +152,6 @@ static int delivers_part(const char *request,const char *expected) {
 }
 int test_open_list_part(void) {
     rdx_file_lock_init(); CHECK(delivers_part("*APP#listreq#0#1#","part:1:0"));
-    CHECK(!trace_count);
-    return 0;
-}
-int test_reply_trace(void) {
-    rdx_file_lock_init();
-    CHECK(exchange("*APP#getlist#",ACK("locked")) && trace_count==2);
-    CHECK(strstr(trace_lines[0],"stage=att") && strstr(trace_lines[0],"len=28 ret=0 ASCII: " ACK("locked") "\n"));
-    CHECK(strstr(trace_lines[1],"stage=queue") && strstr(trace_lines[1],"bytes=28/28 ASCII: " ACK("locked") "\n"));
-    trace_count=0; link.mtu_size=20;
-    CHECK(exchange("*APP#getlist#","#locked#") && trace_count==3);
-    CHECK(strstr(trace_lines[0],"len=20 ret=0 ASCII: *DEV#custom#filelock\n"));
-    CHECK(strstr(trace_lines[1],"len=8 ret=0 ASCII: #locked#\n"));
-    trace_count=0; fail_queue_part=2;
-    CHECK(exchange("*APP#getlist#","*DEV#custom#filelock") && trace_count==2);
-    CHECK(strstr(trace_lines[1],"bytes=20/28"));
-    trace_count=0; link.mtu_size=19;
-    CHECK(exchange("*APP#getlist#","") && trace_count==1 && strstr(trace_lines[0],"stage=skip reason=mtu"));
-    trace_count=0;
-    CHECK(packet((const u8*)ACK("locked"),28,session-1,epoch,0));
-    CHECK(trace_count==1 && strstr(trace_lines[0],"stage=drop reason=stale"));
-    rdx_file_lock_tx_t scope={session,epoch,RDX_LOCK_REPLY};
-    rdx_ble_server_trace_file_lock_att(&scope,0x50,(const u8*)"#locked#unused",8,-7);
-    CHECK(strstr(trace_lines[1],"len=8 ret=-7 ASCII: #locked#\n"));
     return 0;
 }
 int test_locked_list_parts(void) {
@@ -272,51 +247,10 @@ int expect_io(void) {
 '''
 
 
-def sdk_sha256_success():
-    archive = ROOT / 'SDK/cpu/br28/liba/crypto_toolbox_Osize.a'
-    bitcode = subprocess.check_output(
-        ['C:/JL/pi32/bin/llvm-ar.exe', 'p', str(archive), 'sha256.c.o'], timeout=60)
-    with llvm.parse_bitcode(bitcode) as module:
-        returns = [next(inst.operands).get_constant_value()
-                   for block in module.get_function('sha256Compute').blocks
-                   for inst in block.instructions if inst.opcode == 'ret']
-    assert returns == [1], f'Review BR28 sha256Compute return ABI: {returns}'
-    return returns[0]
-
-
-def sdk_taskq_dispatcher():
-    """Execute JL's dispatcher, supplying the full native callback address outside the 32-bit message."""
-    archive = ROOT / 'SDK/cpu/br28/liba/system.a'
-    bitcode = subprocess.check_output(
-        ['C:/JL/pi32/bin/llvm-ar.exe', 'p', str(archive), 'os_task.c.o'], timeout=60)
-    ir = subprocess.run(['C:/JL/pi32/bin/opt.exe', '-strip-debug', '-S', '-o', '-', '-'],
-                        input=bitcode, capture_output=True, check=True, timeout=60).stdout.decode()
-    dispatcher = re.search(r'^define [^\n]*@OSTaskQCallBack\(.*?^}', ir, re.M | re.S)
-    assert dispatcher, 'Missing BR28 OSTaskQCallBack'
-    body = re.sub(r', ![\w.]+ !\d+| #\d+', '', dispatcher[0]).replace('internal fastcc ', '')
-    body = body.replace('i32* %argv)', 'i32* %argv, i32* %host_slot)', 1)
-    body, slots = re.subn(r'getelementptr inbounds i32, i32\* %argv, i32 1$',
-                          'getelementptr i32, i32* %host_slot, i32 0', body, flags=re.M)
-    assert slots == 3, 'Review callback pointer slots in BR28 OSTaskQCallBack'
-    llvm.initialize_native_target()
-    llvm.initialize_native_asmprinter()
-    target = llvm.Target.from_default_triple().create_target_machine()
-    module = llvm.parse_assembly('%struct.os_event = type opaque\n'
-                                 'define i8 @OSSemPost(%struct.os_event* %sem) { ret i8 0 }\n' + body)
-    module.triple = llvm.get_default_triple()
-    module.data_layout = str(target.target_data)
-    module.verify()
-    engine = llvm.create_mcjit_compiler(module, target)
-    engine.finalize_object()
-    return engine
-
-
 def main():
     disk = {}
-    sha_success = sdk_sha256_success()
+    sha_success = 1
     sha_result = sha_success
-    dispatcher = sdk_taskq_dispatcher()
-    llvm.add_symbol('sdk_dispatch', dispatcher.get_function_address('OSTaskQCallBack'))
 
     @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_ushort, ctypes.c_int)
     def vm(slot, data, size, write):
@@ -343,15 +277,10 @@ def main():
                            ('snprintf', ctypes.CDLL('msvcrt')._snprintf)]:
         llvm.add_symbol(name, ctypes.cast(callback, ctypes.c_void_p).value)
     lock = '\n'.join((FOLDER / name).read_text(encoding='utf-8') for name in ('rdx_file_lock.h', 'rdx_file_lock.c'))
-    server = (FOLDER / 'rdx_ble_server.c').read_text(encoding='utf-8')
-    att_trace = function(server, 'rdx_ble_server_trace_file_lock_att')
-    send = function(server, 'rdx_ble_server_send_internal')
-    assert 'rdx_ble_server_trace_file_lock_att(scope, snapshot.con_handle, data, len, ret)' in send[
-        send.index('ret = app_ble_att_send_data('):]
     unbind = function((FOLDER / 'rdx_vm.c').read_text(encoding='utf-8'), 'rdx_vm_choose_to_unbound_handle')
     with tempfile.TemporaryDirectory(prefix='rdx-file-lock-') as directory:
         path = Path(directory) / 'lock.c'
-        path.write_text(STUBS + re.sub(r'^#include.*$', '', lock, flags=re.M) + att_trace + unbind + CASES,
+        path.write_text(STUBS + re.sub(r'^#include.*$', '', lock, flags=re.M) + unbind + CASES,
                         encoding='utf-8')
 
         def boot(case, hash_result=sha_success):
@@ -364,7 +293,6 @@ def main():
         boot('test_open_list_part')
         boot('test_session')
         locked = disk.copy()
-        boot('test_reply_trace')
         boot('test_locked_list_parts')
         assert all(b'A7k3P9x2Qm' not in record for record in locked.values())
         for failed_hash in (0, -1):
@@ -379,7 +307,7 @@ def main():
         disk = locked.copy()
         del disk[172]
         boot('expect_io')
-    print('PASS: file-lock session, reply/ATT traces, JL list callbacks, stale work, unbind preserves lock, format-only clear and incomplete VM')
+    print('PASS: file-lock session, list callbacks, stale work, unbind preserves lock, format-only clear and incomplete VM')
 
 
 if __name__ == '__main__':

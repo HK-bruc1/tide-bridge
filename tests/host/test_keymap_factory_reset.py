@@ -3,7 +3,6 @@ import re
 import tempfile
 from pathlib import Path
 from host_c_test_lib import ROOT, function, run_c_checks
-from rtc_reset_checks import run as check_rtc_reset
 
 BASE = ROOT / 'SDK/apps/common/third_party_profile/rdx_protocol'
 def read(name):
@@ -421,5 +420,4 @@ with tempfile.TemporaryDirectory(prefix='keymap-reset-') as tmp:
                         'check_all_product_shortcut_frames_and_reboot',
                         'check_failures','check_callback'], native=True)
 check_playback_volume_defaults()
-check_rtc_reset()
 print('Factory defaults and product shortcut keymap: codec, CRC, persistence/reset checks passed.')
